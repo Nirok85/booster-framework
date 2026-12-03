@@ -59,6 +59,37 @@ interface PopupListenerSets {
   show: Set<() => void>;
   hide: Set<() => void>;
   undoId: number;
+  handleGen: number;
+  popupGen?: number;
+  instanceToken?: string;
+  active: boolean;
+}
+
+const _TextEncoder = new TextEncoder();
+
+function encodeValidatedMessagePayload(
+  data: unknown,
+  label: string,
+  meta: Record<string, unknown>,
+): { ok: true; value: unknown } | { ok: false } {
+  const payload = data === undefined ? null : data;
+  let json: string | undefined;
+  try {
+    json = JSON.stringify(payload);
+  } catch {
+    nativeWarn(`${label}: unserializable payload`, meta);
+    return { ok: false };
+  }
+  if (typeof json !== 'string') {
+    nativeWarn(`${label}: unserializable payload`, meta);
+    return { ok: false };
+  }
+  const bytes = _TextEncoder.encode(json).length;
+  if (bytes > WINDOW_MESSAGE_MAX_BYTES) {
+    nativeWarn(`${label}: payload too large`, { ...meta, bytes });
+    return { ok: false };
+  }
+  return { ok: true, value: JSON.parse(json) };
 }
 
 export function makeUiApi(registry: Registry, bridge: Bridge, relaySecret?: string): UiApi {
@@ -70,13 +101,15 @@ export function makeUiApi(registry: Registry, bridge: Bridge, relaySecret?: stri
   // (lifecycle.rollbackAll), this BC is closed and its listeners released.
   // Without this hook, every re-inject leaks a live message subscription.
   let nextRequestId = 1;
+  let nextHandleGen = 1;
+  let tornDown = false;
 
   // Pending RPCs (attach-popup, open-window). All other UI BC traffic
   // (show / hide / toggle / postMessage / window-set-title / etc.) is
   // fire-and-forget.
   const pending = new Map<
     number,
-    { resolve: (v: unknown) => void; reject: (e: Error) => void }
+    { resolve: (v: unknown) => void; reject: (e: Error) => void; clearTimer: () => void }
   >();
   const popupListeners = new Map<string, PopupListenerSets>();
   // Parallel to popupListeners but for openWindow handles. Keyed by windowId
@@ -87,22 +120,19 @@ export function makeUiApi(registry: Registry, bridge: Bridge, relaySecret?: stri
     hide: Set<() => void>;
     close: Set<(d?: unknown) => void>;
     message: Set<(d?: unknown) => void>;
-    /** Registry undo entry id so the close-event handler can drop the entry
-     *  on user-X-close (no leak in the registry until rollbackAll). Set
-     *  after registry.push returns; cleared in the close-event branch. */
     undoId?: number;
+    handleGen: number;
+    windowGen?: number;
+    active: boolean;
   }>();
 
   ch.raw.addEventListener('message', (ev: MessageEvent) => {
     let msg = ev.data as Record<string, unknown> | null;
     if (!msg || typeof msg !== 'object') return;
-    // Inbound auth: drop untagged/mistagged messages — EXCEPT `popup-message`,
-    // whose only legitimate source is the plugin-authored attachPopup popup
-    // HTML, which carries no secret (the relay never composes it with one).
-    // popup-message merely fires the owning popup handle's on('message')
-    // listeners (scoped by popupId) — accepting it untagged is the documented
-    // carve-out analogous to the tabbed-shell one.
-    if (msg['kind'] !== 'popup-message' && !isTagged(msg, relaySecret)) return;
+    // Inbound auth: ALL BroadcastChannel traffic MUST carry the per-launch
+    // secret tag. Popups communicate via dedicated MessageChannel -> relay ->
+    // secret-tagged RelayChannel, so no untagged carve-out is required.
+    if (!isTagged(msg, relaySecret)) return;
     msg = stripTag(msg);
 
     const requestId =
@@ -110,32 +140,33 @@ export function makeUiApi(registry: Registry, bridge: Bridge, relaySecret?: stri
     const popupId = typeof msg['popupId'] === 'string' ? (msg['popupId'] as string) : undefined;
     const kind = msg['kind'];
 
-    // Only RPC-reply kinds may evict a pending entry. Non-reply kinds
-    // (popup-message, popup-show-event, etc.) must NOT touch pending —
-    // an untagged popup-message with a matching requestId would otherwise
-    // silently evict an in-flight attachPopup/openWindow, causing its
-    // await to hang forever (the timeout guard also no-ops once
-    // pending.has returns false).
     if (requestId !== undefined && pending.has(requestId)) {
       if (kind === 'popup-attached' || kind === 'popup-attach-error'
           || kind === 'window-opened' || kind === 'window-open-error'
           || kind === 'menu-item-added' || kind === 'menu-item-error') {
         const p = pending.get(requestId)!;
         pending.delete(requestId);
-        if (kind === 'popup-attached') p.resolve(msg);
-        else if (kind === 'popup-attach-error') {
+        if (kind === 'popup-attached') {
+          if (popupId && popupListeners.has(popupId)) {
+            const pSets = popupListeners.get(popupId)!;
+            if (typeof msg['popupGen'] === 'number') pSets.popupGen = msg['popupGen'] as number;
+            if (typeof msg['instanceToken'] === 'string') pSets.instanceToken = msg['instanceToken'] as string;
+          }
+          p.resolve(msg);
+        } else if (kind === 'popup-attach-error') {
           p.reject(new Error(typeof msg['error'] === 'string' ? msg['error'] : 'relay error'));
-        }
-        // openWindow uses the same shared `attachRequest` machinery (single
-        // requestId space, same pending map) — route window-opened/error to
-        // the same resolve/reject path so callers don't hang on the timer.
-        else if (kind === 'window-opened') p.resolve(msg);
-        else if (kind === 'window-open-error') {
+        } else if (kind === 'window-opened') {
+          const wid = typeof msg['windowId'] === 'string' ? (msg['windowId'] as string) : undefined;
+          if (wid && windowListeners.has(wid)) {
+            const wSets = windowListeners.get(wid)!;
+            if (typeof msg['windowGen'] === 'number') wSets.windowGen = msg['windowGen'] as number;
+          }
+          p.resolve(msg);
+        } else if (kind === 'window-open-error') {
           p.reject(new Error(typeof msg['error'] === 'string' ? msg['error'] : 'open-window error'));
-        }
-        // addMenuItem — same shared attachRequest machinery.
-        else if (kind === 'menu-item-added') p.resolve(msg);
-        else if (kind === 'menu-item-error') {
+        } else if (kind === 'menu-item-added') {
+          p.resolve(msg);
+        } else if (kind === 'menu-item-error') {
           p.reject(new Error(typeof msg['error'] === 'string' ? msg['error'] : 'menu-item error'));
         }
       }
@@ -143,71 +174,80 @@ export function makeUiApi(registry: Registry, bridge: Bridge, relaySecret?: stri
 
     if (popupId && popupListeners.has(popupId)) {
       const sets = popupListeners.get(popupId)!;
-      if (msg['kind'] === 'popup-message') {
-        for (const cb of sets.message) {
-          try { cb(msg['data']); } catch { /* */ }
-        }
-      } else if (msg['kind'] === 'popup-hide-event') {
-        for (const cb of sets.hide) {
-          try { cb(); } catch { /* */ }
-        }
-      } else if (msg['kind'] === 'popup-show-event') {
-        for (const cb of sets.show) {
-          try { cb(); } catch { /* */ }
+      const msgGen = typeof msg['popupGen'] === 'number' ? (msg['popupGen'] as number) : undefined;
+      const msgToken = typeof msg['instanceToken'] === 'string' ? (msg['instanceToken'] as string) : undefined;
+      const genMatch = sets.popupGen === undefined || msgGen === undefined || msgGen === sets.popupGen;
+      const tokMatch = sets.instanceToken === undefined || msgToken === undefined || msgToken === sets.instanceToken;
+      if (sets.active && genMatch && tokMatch) {
+        if (msg['kind'] === 'popup-message') {
+          for (const cb of sets.message) {
+            try { cb(msg['data']); } catch { /* */ }
+          }
+        } else if (msg['kind'] === 'popup-hide-event') {
+          for (const cb of sets.hide) {
+            try { cb(); } catch { /* */ }
+          }
+        } else if (msg['kind'] === 'popup-show-event') {
+          for (const cb of sets.show) {
+            try { cb(); } catch { /* */ }
+          }
         }
       }
     }
 
-    // openWindow event dispatch: relay → MainShell pushes window-show-event /
-    // window-hide-event / window-close-event / window-message keyed by
-    // `windowId`. Mirrors the popupId block above. close-event also evicts
-    // the listener entry so subsequent events for the same id (including
-    // re-opens) don't fire stale callbacks.
     const windowId = typeof msg['windowId'] === 'string' ? (msg['windowId'] as string) : undefined;
     if (windowId && windowListeners.has(windowId)) {
       const sets = windowListeners.get(windowId)!;
-      if (msg['kind'] === 'window-show-event') {
-        for (const cb of sets.show)    { try { cb(); } catch { /* */ } }
-      } else if (msg['kind'] === 'window-hide-event') {
-        for (const cb of sets.hide)    { try { cb(); } catch { /* */ } }
-      } else if (msg['kind'] === 'window-close-event') {
-        for (const cb of sets.close)   { try { cb(msg['reason']); } catch { /* */ } }
-        // Drop the registry entry too so a later rollbackAll doesn't iterate
-        // a stale undo for a window that's already destroyed. Without this,
-        // the user-X-close path leaked an undo entry until full rollbackAll.
-        if (sets.undoId !== undefined) {
-          try { registry.remove(sets.undoId); } catch { /* */ }
+      const wGen = typeof msg['windowGen'] === 'number' ? (msg['windowGen'] as number) : undefined;
+      const wGenMatch = sets.windowGen === undefined || wGen === undefined || wGen === sets.windowGen;
+      if (sets.active && wGenMatch) {
+        if (msg['kind'] === 'window-show-event') {
+          for (const cb of sets.show)    { try { cb(); } catch { /* */ } }
+        } else if (msg['kind'] === 'window-hide-event') {
+          for (const cb of sets.hide)    { try { cb(); } catch { /* */ } }
+        } else if (msg['kind'] === 'window-close-event') {
+          sets.active = false;
+          for (const cb of sets.close)   { try { cb(msg['reason']); } catch { /* */ } }
+          if (sets.undoId !== undefined) {
+            try { registry.remove(sets.undoId); } catch { /* */ }
+          }
+          if (windowListeners.get(windowId) === sets) {
+            windowListeners.delete(windowId);
+          }
+        } else if (msg['kind'] === 'window-message') {
+          for (const cb of sets.message) { try { cb(msg['data']); } catch { /* */ } }
         }
-        windowListeners.delete(windowId);
-      } else if (msg['kind'] === 'window-message') {
-        for (const cb of sets.message) { try { cb(msg['data']); } catch { /* */ } }
       }
     }
   });
 
   // Top-level BC teardown: closing the channel releases the message listener
-  // and unsubscribes us from cross-context dispatch. Registered as a registry
-  // entry so lifecycle.rollbackAll picks it up on framework re-inject.
+  // and unsubscribes us from cross-context dispatch. Pending RPCs are explicitly
+  // rejected and timers cancelled so callers never hang across rollback.
   registry.push({
     description: 'ui-bc',
     undo: () => {
+      tornDown = true;
       try { ch.close(); } catch { /* */ }
+      for (const p of pending.values()) {
+        try { p.clearTimer(); } catch { /* */ }
+        try { p.reject(new Error('ui: torn down during rollback')); } catch { /* */ }
+      }
       pending.clear();
+      for (const s of popupListeners.values()) s.active = false;
+      for (const s of windowListeners.values()) s.active = false;
       popupListeners.clear();
       windowListeners.clear();
     },
   });
 
-  // Share the same underlying channel; external-window.ts tags its own
-  // outbound (open/set-url/close) and filters its inbound (open-reply/
-  // close-event) via the secret so the relay accepts them.
   const externalWindowApi = createExternalWindowApi({ bcChannel: ch.raw, relaySecret });
 
   function attachRequest<T>(req: Record<string, unknown>, timeoutMs: number = ATTACH_TIMEOUT_MS): Promise<T> {
+    if (tornDown) {
+      return Promise.reject(new Error('attachRequest: ui bridge has been torn down'));
+    }
     if (nextRequestId > UI_REQUEST_ID_MAX) {
-      // Hit the cap — would collide with steam.ts's id space (>=100_000)
-      // on the same BC channel. Treat as fatal for this attempt; caller
-      // sees a rejected promise, registry/plugin can decide next steps.
       return Promise.reject(new Error(
         `attachRequest: ui requestId exhausted (>${UI_REQUEST_ID_MAX})`,
       ));
@@ -230,6 +270,7 @@ export function makeUiApi(registry: Registry, bridge: Bridge, relaySecret?: stri
           clearTimeout(timer);
           reject(e);
         },
+        clearTimer: () => clearTimeout(timer),
       });
       ch.post(message);
     });
@@ -426,38 +467,39 @@ export function makeUiApi(registry: Registry, bridge: Bridge, relaySecret?: stri
       const hideOnBlur = opts.hideOnBlur ?? true;
 
       let visible = false;
-      // Register listener sets and registry undo BEFORE awaiting attachRequest
-      // so that any popup-show-event / popup-hide-event BC messages that
-      // arrive during the attach roundtrip are not silently dropped.
+      let destroyed = false;
+      const handleGen = nextHandleGen++;
+      const prevSets = popupListeners.get(opts.id);
+      if (prevSets) prevSets.active = false;
       const sets: PopupListenerSets = {
         message: new Set(),
         show: new Set(),
         hide: new Set(),
+        handleGen,
+        active: true,
         undoId: registry.push({
           description: `popup:${opts.id}`,
           undo: () => {
-            // Fire-and-forget: relay's teardown also Closes() the popup, but
-            // calling out here on framework rollback ensures no orphan even
-            // if relay hasn't started yet (race on injection ordering).
+            destroyed = true;
+            sets.active = false;
             try { ch.post({ kind: 'popup-destroy', popupId: opts.id }); } catch { /* */ }
-            popupListeners.delete(opts.id);
+            if (popupListeners.get(opts.id) === sets) popupListeners.delete(opts.id);
           },
         }),
       };
-      // Visibility tracking is driven ONLY by BC events from the relay.
-      // show/hide/toggle are pure fire-and-forget; the relay echoes back
-      // popup-show-event / popup-hide-event which update `visible` and fire
-      // the listener sets. This avoids the race where local toggle() flipped
-      // `visible` before the relay's gate had a chance to consume the call.
+      const isCurrentHandle = (): boolean =>
+        !destroyed && !tornDown && sets.active && popupListeners.get(opts.id) === sets;
       sets.show.add(() => { visible = true; });
       sets.hide.add(() => { visible = false; });
       popupListeners.set(opts.id, sets);
 
-      // attach-popup is the only awaiting RPC. Show / hide / toggle /
-      // postMessage are fire-and-forget — relay drives a SINGLE pre-allocated
-      // native popup window per popupId; toggling it never spawns extras.
       try {
-        await attachRequest<{ kind: 'popup-attached'; popupId: string }>({
+        const resp = await attachRequest<{
+          kind: 'popup-attached';
+          popupId: string;
+          popupGen?: number;
+          instanceToken?: string;
+        }>({
           kind: 'attach-popup',
           popupId: opts.id,
           html: opts.html,
@@ -473,10 +515,11 @@ export function makeUiApi(registry: Registry, bridge: Bridge, relaySecret?: stri
           transparentParent: opts.transparentParent,
           overrideRedirect:  opts.overrideRedirect,
         });
+        if (typeof resp.popupGen === 'number') sets.popupGen = resp.popupGen;
+        if (typeof resp.instanceToken === 'string') sets.instanceToken = resp.instanceToken;
       } catch (e) {
-        // Clean up the eagerly registered state so partial failures don't
-        // leave orphaned entries in popupListeners or the registry.
-        popupListeners.delete(opts.id);
+        sets.active = false;
+        if (popupListeners.get(opts.id) === sets) popupListeners.delete(opts.id);
         registry.remove(sets.undoId);
         throw e;
       }
@@ -485,16 +528,22 @@ export function makeUiApi(registry: Registry, bridge: Bridge, relaySecret?: stri
         width:  widthClamped,
         height: heightClamped,
         show(at): void {
+          if (!isCurrentHandle()) return;
           ch.post({ kind: 'popup-show', popupId: opts.id, x: at.x, y: at.y });
         },
         hide(): void {
+          if (!isCurrentHandle()) return;
           ch.post({ kind: 'popup-hide', popupId: opts.id });
         },
         toggle(at): void {
+          if (!isCurrentHandle()) return;
           ch.post({ kind: 'popup-toggle', popupId: opts.id, x: at.x, y: at.y });
         },
         postMessage(data): void {
-          ch.post({ kind: 'popup-postMessage', popupId: opts.id, data });
+          if (!isCurrentHandle()) return;
+          const encoded = encodeValidatedMessagePayload(data, 'popup.postMessage', { popupId: opts.id });
+          if (!encoded.ok) return;
+          ch.post({ kind: 'popup-postMessage', popupId: opts.id, data: encoded.value });
         },
         on(event, cb): () => void {
           const set = sets[event];
@@ -502,12 +551,15 @@ export function makeUiApi(registry: Registry, bridge: Bridge, relaySecret?: stri
           return () => { set.delete(cb); };
         },
         isVisible(): boolean {
-          return visible;
+          return isCurrentHandle() ? visible : false;
         },
         destroy(): void {
-          ch.post({ kind: 'popup-destroy', popupId: opts.id });
-          popupListeners.delete(opts.id);
-          registry.remove(sets.undoId);
+          if (destroyed) return;
+          destroyed = true;
+          sets.active = false;
+          try { ch.post({ kind: 'popup-destroy', popupId: opts.id }); } catch { /* */ }
+          if (popupListeners.get(opts.id) === sets) popupListeners.delete(opts.id);
+          try { registry.remove(sets.undoId); } catch { /* */ }
         },
       };
     },
@@ -542,40 +594,37 @@ export function makeUiApi(registry: Registry, bridge: Bridge, relaySecret?: stri
       // window-close-event OR caller-driven close().
       let visible = false;
       let closed  = false;
+      const handleGen = nextHandleGen++;
+      const prevWin = windowListeners.get(opts.id);
+      if (prevWin) prevWin.active = false;
       const sets = {
         show:    new Set<() => void>(),
         hide:    new Set<() => void>(),
         close:   new Set<(d?: unknown) => void>(),
         message: new Set<(d?: unknown) => void>(),
         undoId:  undefined as number | undefined,
+        handleGen,
+        windowGen: undefined as number | undefined,
+        active: true,
       };
-      // Pre-register listener entry BEFORE attachRequest so any window-*
-      // events arriving during the attach roundtrip are not silently
-      // dropped (matches the attachPopup pattern).
+      const isCurrentWindow = (): boolean =>
+        !closed && !tornDown && sets.active && windowListeners.get(opts.id) === sets;
       windowListeners.set(opts.id, sets);
 
       const undoId = registry.push({
         description: `openWindow:${opts.id}`,
         undo: () => {
-          // Fire-and-forget close + listener teardown. Relay's own teardown
-          // will close the popup window separately, but issuing window-close
-          // here ensures no orphan even if relay hasn't started yet (race on
-          // injection ordering).
+          closed = true;
+          sets.active = false;
           try { ch.post({ kind: 'window-close', windowId: opts.id }); } catch { /* */ }
-          windowListeners.delete(opts.id);
+          if (windowListeners.get(opts.id) === sets) windowListeners.delete(opts.id);
         },
       });
-      // Stash undoId on the listener entry so the close-event branch in the
-      // BC dispatch above can drop the registry entry on user-X-close.
       sets.undoId = undoId;
 
-      // Tie local state-mirrors to the BC-driven event Sets so they reflect
-      // last-acked-intent (not future state). isVisible() may briefly lag a
-      // call to show()/hide() until the relay echo arrives — same model as
-      // attachPopup.
       sets.show.add(()  => { visible = true;  });
       sets.hide.add(()  => { visible = false; });
-      sets.close.add(() => { closed  = true;  });
+      sets.close.add(() => { closed  = true; sets.active = false; });
 
       let resp: OpenWindowResponse;
       try {
@@ -588,37 +637,24 @@ export function makeUiApi(registry: Registry, bridge: Bridge, relaySecret?: stri
           width: opts.width, height: opts.height,
           minWidth:  opts.minWidth  ?? 320,
           minHeight: opts.minHeight ?? 240,
-          // resizable defaults FALSE to match Steam's own modal exactly.
-          // RESIZABLE bit triggers Windows DWM restore-from-taskbar
-          // animation; Steam's news modal opens without animation
-          // because it omits the bit. Resize behavior comes from
-          // Steam's React ModalDialog CSS, not the OS frame.
           resizable:     opts.resizable     ?? false,
           noTaskbarIcon: opts.noTaskbarIcon ?? false,
           alwaysOnTop:   opts.alwaysOnTop   ?? false,
-          // composited DEFAULTS OFF for modals — setting it routes Steam to
-          // the chromeless code-path where center_on_window + MoveTo break.
-          // Caller can opt-in via composited:true if they need GPU compositing
-          // (rare; most chat embeds are fine without).
           composited:    opts.composited    ?? false,
           centerOnMain:  opts.centerOnMain  ?? true,
           iframeBackground: opts.iframeBackground,
           embedOrigins: opts.embedOrigins,
         });
+        if (typeof resp.windowGen === 'number') sets.windowGen = resp.windowGen;
       } catch (e) {
-        // attachRequest threw (timeout) — clean up eager state so the
-        // window-id slot is reusable and the registry doesn't hold a
-        // dangling undo for a window that was never created.
-        windowListeners.delete(opts.id);
+        sets.active = false;
+        if (windowListeners.get(opts.id) === sets) windowListeners.delete(opts.id);
         registry.remove(undoId);
         throw e;
       }
-      // Defense-in-depth: BC dispatch (lines 81-84) already rejects the
-      // promise on `window-open-error`, so this branch is normally
-      // unreachable. Kept in case the dispatch ever stops auto-rejecting
-      // (e.g. a new error kind added without symmetric handling).
       if (resp.kind === 'window-open-error') {
-        windowListeners.delete(opts.id);
+        sets.active = false;
+        if (windowListeners.get(opts.id) === sets) windowListeners.delete(opts.id);
         registry.remove(undoId);
         throw new Error(resp.error ?? 'open-window error');
       }
@@ -630,57 +666,38 @@ export function makeUiApi(registry: Registry, bridge: Bridge, relaySecret?: stri
         width:  effW,
         height: effH,
         show(): void {
-          if (closed) return;
+          if (!isCurrentWindow()) return;
           ch.post({ kind: 'window-show', windowId: opts.id });
         },
         hide(): void {
-          if (closed) return;
+          if (!isCurrentWindow()) return;
           ch.post({ kind: 'window-hide', windowId: opts.id });
         },
         close(): void {
-          if (closed) return;
-          ch.post({ kind: 'window-close', windowId: opts.id });
-          // Eagerly drop the registry entry — the relay will eventually emit
-          // window-close-event which would also flip `closed`, but removing
-          // here keeps registry size accurate from the caller's perspective
-          // and prevents a double-fire on rollbackAll. Mirror attachPopup.destroy:
-          // also drop the listener Set so a delayed close-event arriving after
-          // BC teardown can't dispatch into a dangling Set.
-          windowListeners.delete(opts.id);
-          registry.remove(undoId);
+          if (!isCurrentWindow()) return;
+          closed = true;
+          sets.active = false;
+          try { ch.post({ kind: 'window-close', windowId: opts.id }); } catch { /* */ }
+          if (windowListeners.get(opts.id) === sets) windowListeners.delete(opts.id);
+          try { registry.remove(undoId); } catch { /* */ }
         },
         bringToFront(): void {
-          if (closed) return;
+          if (!isCurrentWindow()) return;
           ch.post({ kind: 'window-bring', windowId: opts.id });
         },
         setTitle(s: string): void {
-          if (closed) return;
-          // Wrapper-direct BC: the popup wrapper HTML subscribes to
-          // RELAY_CHANNEL on its own and updates the title bar on this
-          // event (no relay round-trip needed for a pure UI tweak).
+          if (!isCurrentWindow()) return;
           const msg: WindowSetTitleRequest = { kind: 'window-set-title', windowId: opts.id, title: s };
           ch.post(msg);
         },
-        /** Reflects last-acked window-show-event / window-hide-event from the
-         *  relay — NOT real-time native state. If SteamClient.Window calls
-         *  fail or no-op on the wrapper side, this flag may diverge from
-         *  on-screen reality. Acceptable for tech-support / payment use
-         *  cases; cross-check via Steam-side BIsVisible() if needed. */
         isVisible(): boolean {
-          return visible;
+          return isCurrentWindow() ? visible : false;
         },
         postMessage(data: unknown): void {
-          if (closed) return;
-          // url-режим: обёртка мостит в cross-origin iframe; html-режим:
-          // relay ре-броадкастит. Cap в обе стороны (mirror BUS_MAX_BYTES).
-          let bytes = 0;
-          try { bytes = new TextEncoder().encode(JSON.stringify(data)).length; }
-          catch { nativeWarn('openWindow.postMessage: unserializable payload', { windowId: opts.id }); return; }
-          if (bytes > WINDOW_MESSAGE_MAX_BYTES) {
-            nativeWarn('openWindow.postMessage: payload too large', { windowId: opts.id, bytes });
-            return;
-          }
-          ch.post({ kind: 'window-postMessage', windowId: opts.id, data });
+          if (!isCurrentWindow()) return;
+          const encoded = encodeValidatedMessagePayload(data, 'openWindow.postMessage', { windowId: opts.id });
+          if (!encoded.ok) return;
+          ch.post({ kind: 'window-postMessage', windowId: opts.id, data: encoded.value });
         },
         on(event, cb): () => void {
           const set = sets[event];

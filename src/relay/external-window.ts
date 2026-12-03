@@ -41,6 +41,9 @@ let bridge: Bridge | null = null;
 // because its consumer is the UNTRUSTED C++ tabbed-shell controller — tagging
 // would leak the secret to co-resident web content. undefined ⇒ no auth.
 let relaySecret: string | undefined = undefined;
+let controllerSecret: string | undefined = undefined;
+let lastNativeTitleRequestAt = 0;
+let lastNativeTitleSentKey = '';
 // Suppresses MWBM callback during our own Add/Remove operations.
 // Without this, AddWebPageRequest fires the callback synchronously,
 // onMWBMChange broadcasts state before ourEntries is updated, and the
@@ -62,7 +65,10 @@ export function _internal_resetRelay(): void {
   mwbmStore = null;
   bridge = null;
   relaySecret = undefined;
+  controllerSecret = undefined;
   suppressMwbmCallback = false;
+  lastNativeTitleRequestAt = 0;
+  lastNativeTitleSentKey = '';
 }
 
 /** Tagged post for replies destined for the TRUSTED main-shell consumer
@@ -94,11 +100,17 @@ function validateOpenMessage(m: ExternalWindowOpenRequest): string | null {
 function validateUrlInternal(url: unknown, label: string): string | null {
   if (typeof url !== 'string') return `${label}: must be a string`;
   if (url.length > 2048) return `${label}: too long`;
+  if (/[\x00-\x1f\x7f\s]/.test(url)) return `${label}: control or whitespace chars not allowed`;
   if (!/^https:\/\//i.test(url)) return `${label}: only https:// allowed`;
   let parsed: URL;
   try { parsed = new URL(url); } catch { return `${label}: invalid URL`; }
+  if (parsed.protocol !== 'https:') return `${label}: only https:// allowed`;
   if (parsed.username || parsed.password) return `${label}: userinfo not allowed`;
-  if (parsed.port) return `${label}: explicit port not allowed`;
+  if (parsed.port && parsed.port !== '443') return `${label}: explicit port not allowed`;
+  const host = parsed.hostname.toLowerCase();
+  if (!host || host === 'localhost' || host.endsWith('.localhost') || host.includes(':') || /^\d{1,3}(?:\.\d{1,3}){3}$/.test(host)) {
+    return `${label}: loopback or IP-literal host not allowed`;
+  }
   if (/[^\x20-\x7E]/.test(url)) return `${label}: non-ASCII not allowed`;
   return null;
 }
@@ -350,16 +362,51 @@ export function handleStateRequest(): void {
   broadcastState(mwbmStore);
 }
 
+const NATIVE_TITLE_MIN_INTERVAL_MS = 80;
+
 export async function handleNativeTitleRequest(msg: ExternalWindowNativeTitleRequest): Promise<void> {
-  if (typeof msg.title !== 'string' || msg.title.length === 0 || msg.title.length > 200) {
+  if (typeof msg.title !== 'string' || msg.title.length === 0 || msg.title.length > 200 || /[\x00-\x1f\x7f]/.test(msg.title)) {
     console.error('[booster-relay] native-title: invalid title');
     return;
   }
   const g = msg.geometry;
-  if (!g || g.w <= 0 || g.h <= 0) {
+  if (
+    !g ||
+    !Number.isFinite(g.x) || !Number.isFinite(g.y) ||
+    !Number.isFinite(g.w) || !Number.isFinite(g.h) ||
+    g.w <= 0 || g.h <= 0 ||
+    g.w > 16384 || g.h > 16384 ||
+    g.x < -32768 || g.x > 32768 ||
+    g.y < -32768 || g.y > 32768
+  ) {
     console.error('[booster-relay] native-title: invalid geometry');
     return;
   }
+  // When an active solo owned request exists with an explicit effectiveTaskbar string,
+  // reject spoofed title values outside active entry or default reset cases.
+  const activeId = mwbmStore?.m_nActiveWebpageRequestID;
+  if (typeof activeId === 'number') {
+    for (const entry of ourEntries.values()) {
+      if (entry.reqId !== 0 && entry.reqId === activeId && typeof entry.effectiveTaskbar === 'string') {
+        if (msg.title !== entry.effectiveTaskbar && msg.title !== 'Steam — браузер') {
+          console.error('[booster-relay] native-title: title does not match active owned entry');
+          return;
+        }
+        break;
+      }
+    }
+  }
+  const now = Date.now();
+  const key = `${msg.title}|${Math.round(g.x)}|${Math.round(g.y)}|${Math.round(g.w)}|${Math.round(g.h)}`;
+  if (key === lastNativeTitleSentKey && now - lastNativeTitleRequestAt < 500) {
+    return;
+  }
+  if (now - lastNativeTitleRequestAt < NATIVE_TITLE_MIN_INTERVAL_MS) {
+    return;
+  }
+  lastNativeTitleRequestAt = now;
+  lastNativeTitleSentKey = key;
+
   if (!bridge) {
     console.error('[booster-relay] native-title: no bridge');
     return;
@@ -377,33 +424,34 @@ export interface ExternalWindowRelayDeps {
   bridge: Bridge;
   /** Per-launch relay secret. undefined ⇒ no auth (tests / pre-secret injector). */
   relaySecret?: string;
+  /** Dedicated per-controller token issued strictly to TabbedPopupBrowser controller. */
+  controllerSecret?: string;
 }
 
-// The two kinds the UNTRUSTED C++ tabbed-shell controller posts. Accepted
-// UNTAGGED (the controller has no secret) but still structurally validated in
-// their handlers. Everything else (open/set-url/close) is TRUSTED main-shell
-// traffic and requires the tag.
-const CARVE_OUT_KINDS = new Set([
-  'external-window-native-title-request',
-  'external-window-state-request',
-]);
+const CONTROLLER_TOKEN_FIELD = '__sbewtok';
+
+function isControllerAuthorized(m: Record<string, unknown>): boolean {
+  if (isTagged(m, relaySecret)) return true;
+  if (controllerSecret !== undefined && m[CONTROLLER_TOKEN_FIELD] === controllerSecret) return true;
+  return false;
+}
 
 export function setupExternalWindowRelay(deps: ExternalWindowRelayDeps): void {
   bcChannel = deps.bcChannel;
   mwbmStore = deps.mwbmStore ?? null;
   bridge = deps.bridge;
   relaySecret = deps.relaySecret;
-  // The store may not exist yet on a cold start. Install the listener anyway
-  // so setExternalWindowMwbmStore() can activate it as soon as MWBM appears;
-  // open/set-url before that fail fast with 'MWBM not available'.
+  controllerSecret = deps.controllerSecret;
   ensureSubscription(mwbmStore);
 
   deps.bcChannel.addEventListener('message', (e: { data: unknown }) => {
     const m = e.data as any;
     if (!m || typeof m !== 'object') return;
-    // Auth: trusted kinds require the tag; carve-out kinds are accepted
-    // untagged (untrusted tabbed-shell origin) and validated structurally.
-    if (!CARVE_OUT_KINDS.has(m.kind) && !isTagged(m, relaySecret)) return;
+    if (m.kind === 'external-window-native-title-request' || m.kind === 'external-window-state-request') {
+      if (!isControllerAuthorized(m)) return;
+    } else if (!isTagged(m, relaySecret)) {
+      return;
+    }
     switch (m.kind) {
       case 'external-window-open': void handleOpen(m).catch(e => console.error('[booster-relay] handleOpen threw:', e)); break;
       case 'external-window-set-url': void handleSetUrl(m).catch(e => console.error('[booster-relay] handleSetUrl threw:', e)); break;
@@ -425,4 +473,7 @@ export function teardownExternalWindowRelay(): void {
   mwbmStore = null;
   bridge = null;
   relaySecret = undefined;
+  controllerSecret = undefined;
+  lastNativeTitleRequestAt = 0;
+  lastNativeTitleSentKey = '';
 }

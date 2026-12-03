@@ -6,6 +6,7 @@
 - **Default-deny + явный allow**: ни один gated sub-API не доступен,
   пока его capability не выдан в подписанном манифесте И не запрошен
   бандлом.
+- **Trust boundary (single JS realm vs native host)**: в одном `ContextKind` все активные плагины исполняются в одном JS-окружении. `Capability` и per-plugin токены **не изолируют** ко-резидентные JS-плагины друг от друга в памяти браузера — они авторизуют нативные host IPC-вызовы (`net_fetch`, `configs`, `bus`), межконтекстный relay и аудит разрешений подписанного манифеста.
 - **Effective = intersection**: реальный набор = `bundle.capabilities ∩
   manifestEntry.grantedCapabilities`. Эта инвариант реализован в
   `booster-framework/src/plugins/capability-gating.ts::buildGatedSb`.

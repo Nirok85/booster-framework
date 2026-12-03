@@ -46,27 +46,32 @@ let cachedEmailValidated: boolean | undefined | typeof MISS = MISS;
 let cachedIpCountry:      string  | undefined | typeof MISS = MISS;
 let cachedLanguage:       string  | undefined | typeof MISS = MISS;
 
+let accountGeneration = 0;
+
 interface AccountSettingsInflight {
+  gen: number;
   promise: Promise<{ strEmail?: string; bEmailValidated?: boolean } | undefined>;
 }
 let inflightAccountSettings: AccountSettingsInflight | null = null;
 
-interface CountryInflight { promise: Promise<string | undefined>; }
+interface CountryInflight { gen: number; promise: Promise<string | undefined>; }
 let inflightCountry: CountryInflight | null = null;
 
-interface LanguageInflight { promise: Promise<string | undefined>; }
+interface LanguageInflight { gen: number; promise: Promise<string | undefined>; }
 let inflightLanguage: LanguageInflight | null = null;
 
 function clearLazyCaches(): void {
-  // Do NOT null inflight refs here: inflight Promises keep running because
-  // SteamClient calls cannot be cancelled. Race-resolution is handled at
-  // write-time — accountName is rechecked and cache writes are gated on
-  // === MISS, so a late resolver from the previous account can't poison
-  // the current account's cache.
+  // Bump account generation BEFORE clearing lazy caches so any in-flight
+  // SteamClient promises from an earlier generation never share across account
+  // switches (including A -> B -> A) and their late results are dropped.
+  accountGeneration += 1;
   cachedEmail = MISS;
   cachedEmailValidated = MISS;
   cachedIpCountry = MISS;
   cachedLanguage = MISS;
+  inflightAccountSettings = null;
+  inflightCountry = null;
+  inflightLanguage = null;
 }
 
 function isRelevantChange(
@@ -115,6 +120,7 @@ export function __resetForTests(): void {
   prevSnapshot = null;
   prevPersonaName = undefined;
   listenerActive = false;
+  accountGeneration += 1;
   cachedEmail = MISS;
   cachedEmailValidated = MISS;
   cachedIpCountry = MISS;
@@ -201,17 +207,24 @@ export function handleRequestSnapshot(bc: RelayPoster): void {
   }
 }
 
-async function fetchAccountSettings(): Promise<{ strEmail?: string; bEmailValidated?: boolean } | undefined> {
-  if (inflightAccountSettings) return inflightAccountSettings.promise;
+async function fetchAccountSettings(
+  reqGen: number,
+): Promise<{ strEmail?: string; bEmailValidated?: boolean } | undefined> {
+  if (inflightAccountSettings && inflightAccountSettings.gen === reqGen) {
+    return inflightAccountSettings.promise;
+  }
   const promise = (async () => {
     const sc = window.SteamClient;
     if (typeof sc?.Settings?.GetAccountSettings !== 'function') return undefined;
     try { return await sc.Settings.GetAccountSettings(); }
     catch { return undefined; }
   })();
-  inflightAccountSettings = { promise };
+  const entry: AccountSettingsInflight = { gen: reqGen, promise };
+  inflightAccountSettings = entry;
   const r = await promise;
-  inflightAccountSettings = null;
+  if (inflightAccountSettings === entry) {
+    inflightAccountSettings = null;
+  }
   return r;
 }
 
@@ -230,10 +243,11 @@ export async function handleGetUserAccountSettings(
     });
     return;
   }
+  const genAtRequest = accountGeneration;
   const accountAtRequest = latestUserChange?.strAccountName;
-  const r = await fetchAccountSettings();
-  if (latestUserChange?.strAccountName !== accountAtRequest) {
-    // Account switched mid-fetch — caller gets undefined, NO cache write.
+  const r = await fetchAccountSettings(genAtRequest);
+  if (genAtRequest !== accountGeneration || latestUserChange?.strAccountName !== accountAtRequest) {
+    // Account generation switched mid-fetch — drop stale result, NO cache write.
     bc.postMessage({
       kind: 'user-account-settings-ok',
       requestId: msg.requestId,
@@ -261,8 +275,11 @@ export async function handleGetUserCountry(msg: GetUserCountryRequest, bc: Relay
     bc.postMessage({ kind: 'user-country-ok', requestId: msg.requestId, value: cachedIpCountry });
     return;
   }
-  if (!inflightCountry) {
+  const genAtRequest = accountGeneration;
+  const accountAtRequest = latestUserChange?.strAccountName;
+  if (!inflightCountry || inflightCountry.gen !== genAtRequest) {
     inflightCountry = {
+      gen: genAtRequest,
       promise: (async () => {
         const sc = window.SteamClient;
         if (typeof sc?.User?.GetIPCountry !== 'function') return undefined;
@@ -271,10 +288,10 @@ export async function handleGetUserCountry(msg: GetUserCountryRequest, bc: Relay
       })(),
     };
   }
-  const accountAtRequest = latestUserChange?.strAccountName;
-  const v = await inflightCountry.promise;
-  inflightCountry = null;
-  if (latestUserChange?.strAccountName !== accountAtRequest) {
+  const entry = inflightCountry;
+  const v = await entry.promise;
+  if (inflightCountry === entry) inflightCountry = null;
+  if (genAtRequest !== accountGeneration || latestUserChange?.strAccountName !== accountAtRequest) {
     bc.postMessage({ kind: 'user-country-ok', requestId: msg.requestId, value: undefined });
     return;
   }
@@ -288,8 +305,11 @@ export async function handleGetUserLanguage(msg: GetUserLanguageRequest, bc: Rel
     bc.postMessage({ kind: 'user-language-ok', requestId: msg.requestId, value: cachedLanguage });
     return;
   }
-  if (!inflightLanguage) {
+  const genAtRequest = accountGeneration;
+  const accountAtRequest = latestUserChange?.strAccountName;
+  if (!inflightLanguage || inflightLanguage.gen !== genAtRequest) {
     inflightLanguage = {
+      gen: genAtRequest,
       promise: (async () => {
         const sc = window.SteamClient;
         if (typeof sc?.Settings?.GetCurrentLanguage !== 'function') return undefined;
@@ -298,10 +318,10 @@ export async function handleGetUserLanguage(msg: GetUserLanguageRequest, bc: Rel
       })(),
     };
   }
-  const accountAtRequest = latestUserChange?.strAccountName;
-  const v = await inflightLanguage.promise;
-  inflightLanguage = null;
-  if (latestUserChange?.strAccountName !== accountAtRequest) {
+  const entry = inflightLanguage;
+  const v = await entry.promise;
+  if (inflightLanguage === entry) inflightLanguage = null;
+  if (genAtRequest !== accountGeneration || latestUserChange?.strAccountName !== accountAtRequest) {
     bc.postMessage({ kind: 'user-language-ok', requestId: msg.requestId, value: undefined });
     return;
   }

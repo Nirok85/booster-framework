@@ -103,26 +103,35 @@ export function handleWrapperBcMessage(
   }
 }
 
+const SAFE_BG_HEX_RE = /^#(?:[0-9a-f]{3}|[0-9a-f]{4}|[0-9a-f]{6}|[0-9a-f]{8})$/i;
+const SAFE_BG_RGB_RE = /^rgba?\(\s*(?:25[0-5]|2[0-4]\d|1?\d?\d)\s*,\s*(?:25[0-5]|2[0-4]\d|1?\d?\d)\s*,\s*(?:25[0-5]|2[0-4]\d|1?\d?\d)(?:\s*,\s*(?:0|1|0?\.\d+))?\s*\)$/i;
+const SAFE_BG_KEYWORDS = new Set(['transparent', 'white', 'black', 'inherit']);
+
+export function sanitizeIframeBackground(raw: unknown): string {
+  if (typeof raw !== 'string') return '#fff';
+  const trimmed = raw.trim();
+  if (SAFE_BG_HEX_RE.test(trimmed) || SAFE_BG_RGB_RE.test(trimmed)) return trimmed;
+  if (SAFE_BG_KEYWORDS.has(trimmed.toLowerCase())) return trimmed.toLowerCase();
+  return '#fff';
+}
+
+function safeScriptJson(value: unknown): string {
+  return JSON.stringify(value).replace(/<\/script/gi, '<\\/script');
+}
+
 export function composeWrapperHtml(args: WrapperArgs): string {
   const escapedTitle  = escapeHtmlText(args.title);
-  const idLiteral     = JSON.stringify(args.windowId);
-  const channelLiteral = JSON.stringify(RELAY_CHANNEL);
-  const secretLiteral  = JSON.stringify(args.relaySecret ?? null);
-  const secretFieldLiteral = JSON.stringify(RELAY_SECRET_FIELD);
-  // Default '#fff' covers chat embeds + most light-themed pages.
-  // No escaping here because we trust the caller (mirrors the html-mode
-  // trust boundary documented in WrapperArgs.iframeBackground).
-  const iframeBg = args.iframeBackground ?? '#fff';
+  const idLiteral     = safeScriptJson(args.windowId);
+  const channelLiteral = safeScriptJson(RELAY_CHANNEL);
+  const secretLiteral  = safeScriptJson(args.relaySecret ?? null);
+  const secretFieldLiteral = safeScriptJson(RELAY_SECRET_FIELD);
+  const iframeBg = sanitizeIframeBackground(args.iframeBackground);
 
-  // Per-window background — the embed's predominant tone — so margins don't
-  // letterbox when the content is narrower than the popup. Composed inline
-  // (kept out of the static WRAPPER_CSS) because the colour is dynamic; lives
-  // in the bundle as a tiny template fragment, not an unminifiable comment.
   const iframeRule = `iframe.frame{display:block;width:100%;height:calc(100% - 32px);border:0;background:${iframeBg}}`;
 
   const iframeAttr = args.content.kind === 'url'
     ? `src="${escapeHtmlAttr(args.content.url)}"`
-    : `srcdoc="${escapeHtmlAttr(args.content.html)}"`;
+    : `sandbox="allow-scripts" srcdoc="${escapeHtmlAttr(args.content.html)}"`;
 
   let frameOrigin = '';
   if (args.content.kind === 'url') {
@@ -131,18 +140,12 @@ export function composeWrapperHtml(args: WrapperArgs): string {
   const embedOrigins = frameOrigin
     ? Array.from(new Set([frameOrigin, ...(args.embedOrigins ?? [])]))
     : [];
-  const frameOriginLiteral  = JSON.stringify(frameOrigin);
-  const embedOriginsLiteral = JSON.stringify(embedOrigins);
-  const appVersionLiteral   = JSON.stringify(APP_VERSION);
+  const frameOriginLiteral  = safeScriptJson(frameOrigin);
+  const embedOriginsLiteral = safeScriptJson(embedOrigins);
+  const appVersionLiteral   = safeScriptJson(APP_VERSION);
   const MSG_CAP = WINDOW_MESSAGE_MAX_BYTES;
   const acceptLiteral = acceptFrameMessage.toString();
 
-  // html/body classes match Steam's "Новости обновлений" modal exactly.
-  // Steam's PopupClass also accepts these via ctor params (html_class /
-  // body_class), but document.write below would wipe them — so we
-  // hardcode in our wrapper. The classes activate Steam's React modal
-  // CSS rules (loaded into every popup) and may suppress the Windows
-  // DWM restore-from-taskbar animation that bare flags=2 doesn't.
   return `<!DOCTYPE html>
 <html lang="ru" class="client_chat_frame fullheight ModalDialogPopup">
 <head><meta charset="utf-8"><title>${escapedTitle}</title>
@@ -164,8 +167,6 @@ export function composeWrapperHtml(args: WrapperArgs): string {
     const SB_SEC = ${secretLiteral};
     const SB_SEC_FIELD = ${secretFieldLiteral};
     const sbBC = new BroadcastChannel(${channelLiteral});
-    // Tag outbound so the relay (window-user-close) + ui.ts (window-message)
-    // accept it; the wrapper is trusted (iframe-isolated) and bears the secret.
     function sbPost(m) {
       if (SB_SEC) { const o = Object.assign({}, m); o[SB_SEC_FIELD] = SB_SEC; sbBC.postMessage(o); }
       else sbBC.postMessage(m);
@@ -176,9 +177,6 @@ export function composeWrapperHtml(args: WrapperArgs): string {
       try { window.SteamClient.Window.Close(); } catch (e) {}
     });
     function buildEmbed() {
-      // v:1 — версия протокола; должна совпадать с SB_EMBED_V в protocol.ts.
-      // Импорт здесь невозможен: функция сериализуется через .toString() и
-      // выполняется в контексте попапа, где module-scope недоступен.
       return { __sbEmbed:true, v:1, type:'sb:embed', windowId: POPUP_ID,
                app:{ name:'SteamBooster', version: APP_VERSION } };
     }
@@ -189,6 +187,10 @@ export function composeWrapperHtml(args: WrapperArgs): string {
     }
     if (frame) frame.addEventListener('load', sendEmbed);
     const accept = ${acceptLiteral};
+    function utf8ByteLengthStr(str) {
+      if (typeof TextEncoder === 'function') return new TextEncoder().encode(str).length;
+      return unescape(encodeURIComponent(str)).length;
+    }
     function onFrameMsg(e) {
       const w = frame && frame.contentWindow;
       if (!accept(e.source, e.origin, w, EMBED_ORIGINS)) return;
@@ -197,11 +199,13 @@ export function composeWrapperHtml(args: WrapperArgs): string {
         try { e.source.postMessage(buildEmbed(), e.origin); } catch (er) {}
         return;
       }
-      // inbound cap: JSON.stringify length (UTF-16 ед.) — намеренная
-      // асимметрия с outbound (UTF-8 байты в ui.ts); оба ~16 КБ, точная
-      // мера не критична, это backstop против флуда.
-      try { if (JSON.stringify(d).length > MSG_CAP) return; } catch (er) { return; }
-      try { sbPost({ kind:'window-message', windowId: POPUP_ID, data: d }); } catch (er) {}
+      var jsonStr;
+      try { jsonStr = JSON.stringify(d === undefined ? null : d); } catch (er) { return; }
+      if (typeof jsonStr !== 'string') return;
+      if (utf8ByteLengthStr(jsonStr) > MSG_CAP) return;
+      var safeData;
+      try { safeData = JSON.parse(jsonStr); } catch (er) { return; }
+      try { sbPost({ kind:'window-message', windowId: POPUP_ID, data: safeData }); } catch (er) {}
     }
     window.addEventListener('message', onFrameMsg);
     const handleBc = ${handleWrapperBcMessage.toString()};

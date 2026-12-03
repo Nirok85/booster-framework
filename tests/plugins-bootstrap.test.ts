@@ -13,8 +13,10 @@
 
 import { test, expect, beforeEach } from 'bun:test';
 import {
+  clearPluginOutcomes,
   drainPluginsOnReady,
   filterEligiblePlugins,
+  getPluginOutcomes,
   readPluginsManifest,
   type PluginsManifestPrefix,
   type SbApiWithOutcomes,
@@ -152,7 +154,7 @@ test('drainPluginsOnReady with absent manifest stashes empty outcomes and warns'
     log: { warn: (m) => warnings.push(m), info: () => {} },
   });
   expect(outcomes).toEqual([]);
-  expect((sb as SbApiWithOutcomes)._pluginOutcomes).toEqual([]);
+  expect(getPluginOutcomes(sb)).toEqual([]);
   expect(warnings.some((w) => w.includes('__SB_PLUGINS_MANIFEST__ missing'))).toBe(true);
 });
 
@@ -399,15 +401,18 @@ test('drainPluginsOnReady stashes outcomes on realSb._pluginOutcomes', async () 
       grantedCapabilities: [Capability.Ui],
     }],
   };
+  Object.freeze(sb);
   await drainPluginsOnReady({
     registry, manifest, realSb: sb, bridge,
     currentUrl: 'https://example.com/',
   });
-  const stashed = (sb as SbApiWithOutcomes)._pluginOutcomes;
+  const stashed = getPluginOutcomes(sb);
   expect(stashed).toBeDefined();
   expect(stashed).toHaveLength(1);
   expect(stashed?.[0].ok).toBe(true);
   expect(typeof stashed?.[0].cleanup).toBe('function');
+  clearPluginOutcomes(sb);
+  expect(getPluginOutcomes(sb)).toBeUndefined();
 });
 
 test('drainPluginsOnReady continues after one plugin init throws', async () => {

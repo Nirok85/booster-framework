@@ -27,21 +27,47 @@ const CLEANUP_TIMEOUT_MS = 5_000;
 export async function runPluginInits(
   plugins: readonly PluginManifest[],
   makeContext: (plugin: PluginManifest) => PluginContext,
+  signal?: AbortSignal,
 ): Promise<PluginInitOutcome[]> {
   const results: PluginInitOutcome[] = [];
   for (const plugin of plugins) {
+    if (signal?.aborted) break;
     const ctx = makeContext(plugin);
     try {
       const initPromise = Promise.resolve(plugin.init(ctx));
       // Suppress unhandled-rejection if init rejects after timeout:
       initPromise.catch(() => { /* swallow late rejection */ });
-      const initResult = await Promise.race([
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      let onAbort: (() => void) | undefined;
+      const races: Promise<'aborted' | 'timeout' | void | (() => void | Promise<void>)>[] = [
         initPromise,
-        new Promise<undefined>((resolve) =>
-          setTimeout(() => resolve(undefined), INIT_TIMEOUT_MS),
-        ),
-      ]);
-      const cleanup = (typeof initResult === 'function') ? initResult : undefined;
+        new Promise<'timeout'>((resolve) => {
+          timer = setTimeout(() => resolve('timeout'), INIT_TIMEOUT_MS);
+        }),
+      ];
+      if (signal) {
+        races.push(
+          new Promise<'aborted'>((resolve) => {
+            onAbort = () => resolve('aborted');
+            signal.addEventListener('abort', onAbort, { once: true });
+          }),
+        );
+      }
+      const raced = await Promise.race(races);
+      if (timer !== undefined) clearTimeout(timer);
+      if (signal && onAbort) signal.removeEventListener('abort', onAbort);
+
+      if (raced === 'aborted' || signal?.aborted) {
+        // Ensure a late-resolving init cleanup is still invoked once it settles.
+        void initPromise.then(async (res) => {
+          if (typeof res === 'function') {
+            try { await res(); } catch { /* swallow */ }
+          }
+        }).catch(() => {});
+        break;
+      }
+
+      const cleanup = (typeof raced === 'function') ? raced : undefined;
       results.push({ pluginId: plugin.id, ok: true, cleanup });
     } catch (e) {
       results.push({ pluginId: plugin.id, ok: false, error: String(e) });

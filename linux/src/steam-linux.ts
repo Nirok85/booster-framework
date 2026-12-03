@@ -10,7 +10,7 @@ import {
 } from 'node:fs';
 import { createServer } from 'node:net';
 import { homedir } from 'node:os';
-import { basename, join } from 'node:path';
+import { basename, join, posix } from 'node:path';
 import { spawn } from 'node:child_process';
 import { DEFAULT_DEVTOOLS_PORT } from './config';
 import type { Logger } from './logger';
@@ -30,14 +30,24 @@ export interface SteamProcessState {
   cdpPort: number | null;
 }
 
-const TRUSTED_STEAM_PATH_FRAGMENTS = [
-  '/.local/share/steam/',
-  '/.steam/',
-  '/.var/app/com.valvesoftware.steam/',
+const TRUSTED_STEAM_BINARIES = new Set(['steam', 'steam.sh', 'steamwebhelper']);
+
+const TRUSTED_HOME_STEAM_RE =
+  /^\/home\/[^/\0]+\/(?:\.local\/share\/(?:Steam|steam)|\.steam\/(?:debian-installation|steam|root)|\.steam|\.var\/app\/com\.valvesoftware\.Steam(?:\/(?:\.local\/share\/(?:Steam|steam)|data\/Steam))?)\/(?:(?:ubuntu12_(?:32|64)|steamrt64)\/)?(?:steam|steam\.sh|steamwebhelper)$/;
+
+const TRUSTED_SYSTEM_STEAM_PATHS = new Set([
+  '/usr/bin/steam',
+  '/usr/games/steam',
+]);
+
+const TRUSTED_SYSTEM_STEAM_PREFIXES = [
   '/usr/lib/steam/',
-  '/usr/games/',
-  '/usr/bin/',
-  '/app/',
+  '/usr/lib32/steam/',
+  '/usr/lib64/steam/',
+  '/usr/libexec/steam/',
+  '/app/bin/',
+  '/app/share/steam/',
+  '/opt/steam/',
 ];
 
 export function splitShellCommand(raw: string): string[] {
@@ -190,23 +200,67 @@ function readProcExePath(procEntryDir: string): string | null {
   }
 }
 
-export function isTrustedSteamBinaryPath(binPath: string, extraSteamDir?: string): boolean {
-  if (!binPath) return false;
-  const lower = binPath.toLowerCase();
+export function isTrustedSteamBinaryPath(
+  binPath: string,
+  extraSteamDir?: string,
+  homeDir: string = homedir(),
+): boolean {
+  if (!binPath || binPath.includes('\0') || !binPath.startsWith('/')) return false;
+  const normalized = posix.normalize(binPath);
+  if (normalized !== binPath && normalized !== binPath.replace(/\/+$/, '')) {
+    // Reject non-canonical '..' or tricky unnormalized traversal segments cleanly.
+    if (binPath.includes('..')) return false;
+  }
+  const lower = normalized.toLowerCase();
   if (lower.startsWith('/tmp/') || lower.startsWith('/var/tmp/') || lower.startsWith('/dev/shm/')) {
     return false;
   }
-  if (extraSteamDir && binPath.startsWith(extraSteamDir)) {
+  const base = basename(normalized);
+  if (!TRUSTED_STEAM_BINARIES.has(base)) {
+    return false;
+  }
+
+  if (extraSteamDir) {
+    const normExtra = posix.normalize(extraSteamDir).replace(/\/+$/, '');
+    if (normExtra.startsWith('/') && (normalized.startsWith(`${normExtra}/`) || normalized === normExtra)) {
+      return true;
+    }
+  }
+
+  const normHome = posix.normalize(homeDir).replace(/\/+$/, '');
+  if (normHome.startsWith('/')) {
+    for (const root of [
+      `${normHome}/.local/share/Steam`,
+      `${normHome}/.local/share/steam`,
+      `${normHome}/.steam`,
+      `${normHome}/.var/app/com.valvesoftware.Steam`,
+    ]) {
+      if (normalized.startsWith(`${root}/`)) {
+        const rel = normalized.slice(root.length + 1);
+        if (
+          /^(?:(?:debian-installation|steam|root|\.local\/share\/(?:Steam|steam)|data\/Steam)\/)?(?:(?:ubuntu12_(?:32|64)|steamrt64)\/)?(?:steam|steam\.sh|steamwebhelper)$/.test(rel)
+        ) {
+          return true;
+        }
+      }
+    }
+  }
+
+  if (TRUSTED_HOME_STEAM_RE.test(normalized)) {
     return true;
   }
-  if (TRUSTED_STEAM_PATH_FRAGMENTS.some((frag) => lower.includes(frag))) {
+  if (TRUSTED_SYSTEM_STEAM_PATHS.has(normalized)) {
     return true;
   }
-  const base = basename(lower);
-  return (
-    (base === 'steamwebhelper' || base === 'steam' || base === 'steam.sh') &&
-    binPath.includes('/')
-  );
+  for (const prefix of TRUSTED_SYSTEM_STEAM_PREFIXES) {
+    if (normalized.startsWith(prefix)) {
+      const rel = normalized.slice(prefix.length);
+      if (/^(?:ubuntu12_(?:32|64)\/)?(?:steam|steam\.sh|steamwebhelper)$/.test(rel)) {
+        return true;
+      }
+    }
+  }
+  return false;
 }
 
 export function inspectSteamProcesses(
@@ -241,20 +295,21 @@ export function inspectSteamProcesses(
       const args = parseProcCmdline(cmdRaw);
       const bin = args[0] ?? '';
       const exePath = readProcExePath(entryDir);
+      if (procRoot === '/proc' && !exePath) continue;
+      if (exePath && !isTrustedSteamBinaryPath(exePath, opts?.steamDir)) continue;
       const verifiedPath = exePath ?? bin;
       const base = basename(bin);
       const exeBase = exePath ? basename(exePath) : base;
 
-      if (base === 'steamwebhelper' || exeBase === 'steamwebhelper' || bin.includes('/steamwebhelper')) {
+      if (exeBase === 'steamwebhelper' || (exePath === null && (base === 'steamwebhelper' || bin.includes('/steamwebhelper')))) {
         if (!isTrustedSteamBinaryPath(verifiedPath, opts?.steamDir)) continue;
         webhelperPids.push(pid);
         const port = extractCdpPortFromArgs(args);
         if (port !== null) cdpPort = port;
       } else if (
-        base === 'steam' ||
-        base === 'steam.sh' ||
-        bin.endsWith('/ubuntu12_32/steam') ||
-        bin.endsWith('/steamrt64/steam')
+        exeBase === 'steam' ||
+        exeBase === 'steam.sh' ||
+        (exePath === null && (base === 'steam' || base === 'steam.sh' || bin.endsWith('/ubuntu12_32/steam') || bin.endsWith('/steamrt64/steam')))
       ) {
         if (!isTrustedSteamBinaryPath(verifiedPath, opts?.steamDir)) continue;
         steamPids.push(pid);

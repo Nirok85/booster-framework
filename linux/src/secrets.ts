@@ -6,6 +6,7 @@ export interface LaunchSecrets {
   resolverName: string;
   busDispatchName: string;
   relaySecret: string;
+  tabbedShellToken: string;
   keysActivate: string;
   rateAccountData: string;
   keysPurchase: string;
@@ -35,6 +36,7 @@ export class SecretRegistry {
   readonly launch: LaunchSecrets;
   private frameworkDigest: Buffer;
   private siteTokenDigest: Buffer;
+  private tabbedShellTokenDigest: Buffer;
   private readonly pluginEntries: Array<{ digest: Buffer; plugin: ResolvedPlugin }> = [];
   private readonly idToToken = new Map<string, string>();
 
@@ -44,6 +46,7 @@ export class SecretRegistry {
       resolverName: randIdentifier('__sb_r'),
       busDispatchName: randIdentifier('__sb_b'),
       relaySecret: randHex(24),
+      tabbedShellToken: randHex(24),
       keysActivate: randIdentifier('__sb_ka'),
       rateAccountData: randIdentifier('__sb_ra'),
       keysPurchase: randIdentifier('__sb_kp'),
@@ -54,6 +57,7 @@ export class SecretRegistry {
     };
     this.frameworkDigest = sha256Digest(this.launch.frameworkToken);
     this.siteTokenDigest = sha256Digest(this.launch.siteToken);
+    this.tabbedShellTokenDigest = sha256Digest(this.launch.tabbedShellToken);
   }
 
   assignPluginTokens(plugins: readonly ResolvedPlugin[]): void {
@@ -66,6 +70,11 @@ export class SecretRegistry {
     }
   }
 
+  clearPluginTokens(): void {
+    this.pluginEntries.length = 0;
+    this.idToToken.clear();
+  }
+
   getPluginToken(pluginId: string): string | undefined {
     return this.idToToken.get(pluginId);
   }
@@ -73,6 +82,11 @@ export class SecretRegistry {
   verifySiteToken(token: unknown): boolean {
     if (typeof token !== 'string' || token.length === 0) return false;
     return timingSafeEqual(sha256Digest(token), this.siteTokenDigest);
+  }
+
+  verifyTabbedShellToken(token: unknown): boolean {
+    if (typeof token !== 'string' || token.length === 0) return false;
+    return timingSafeEqual(sha256Digest(token), this.tabbedShellTokenDigest);
   }
 
   authenticate(token: unknown): TokenIdentity | null {

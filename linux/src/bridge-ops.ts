@@ -1,7 +1,10 @@
+import { isIP } from 'node:net';
+import { ContextKind } from '../../src/api/api-types';
+import { ALLOWED_HOST_RE } from '../../src/testing/plugin-meta';
 import type { CliConfig } from './config';
 import type { ConfigStore } from './crypto-store';
 import type { Logger } from './logger';
-import type { ResolvedBundles } from './manifest';
+import type { ResolvedBundles, ResolvedPlugin } from './manifest';
 import type { SecretRegistry, TokenIdentity } from './secrets';
 import type { StoreCountryCache } from './store-country';
 import type { CdpClient } from './cdp-client';
@@ -22,6 +25,10 @@ export interface SessionRef {
   targetId: string;
   kind: string;
   client: CdpClient;
+  lastUrl?: string;
+  docGeneration?: number;
+  primaryContextId?: number;
+  isContextAlive?: (executionContextId: number) => boolean;
 }
 
 export interface BridgeRouterDeps {
@@ -40,7 +47,7 @@ export interface BridgeRouterDeps {
   fetchImpl?: typeof fetch;
   listTargetsImpl?: () => Promise<CdpTargetInfo[]>;
   injectTitleOverrideImpl?: (url: string, title: string, priorTargetIds: string[]) => Promise<void>;
-  setNativeTitleImpl?: (title: string, geometry: WindowGeometry) => boolean;
+  setNativeTitleImpl?: (title: string, geometry: WindowGeometry) => boolean | Promise<boolean>;
 }
 
 export function buildBoosterHeadersList(
@@ -77,22 +84,88 @@ function callerAllowsHost(identity: TokenIdentity, hostname: string): boolean {
   return allowed.includes(hostname.toLowerCase());
 }
 
+function matchesUrlPatterns(patterns: readonly string[], url: string): boolean {
+  if (patterns.length === 0) return true;
+  for (const pat of patterns) {
+    try {
+      if (new RegExp(pat).test(url)) return true;
+    } catch { /* skip broken pattern */ }
+  }
+  return false;
+}
+
+function resolveAuthoritativePlugin(
+  bundles: ResolvedBundles,
+  identity: Extract<TokenIdentity, { kind: 'plugin' }>,
+  session: SessionRef,
+): ResolvedPlugin {
+  if (bundles.disabled) {
+    throw new Error('booster is disabled by manifest');
+  }
+  const live = bundles.plugins.find((p) => p.meta.id === identity.plugin.meta.id);
+  if (!live) {
+    throw new Error('plugin_id not in current manifest');
+  }
+  const disabledSet = new Set(bundles.userDisabledPlugins);
+  if (disabledSet.has(live.meta.id) && !live.required) {
+    throw new Error(`plugin '${live.meta.id}' disabled by user`);
+  }
+  if (!live.meta.contextKinds.includes(session.kind as ContextKind)) {
+    throw new Error(`plugin '${live.meta.id}' not permitted in context '${session.kind}'`);
+  }
+  if (session.kind === ContextKind.Web && session.lastUrl !== undefined) {
+    if (!matchesUrlPatterns(live.meta.urlPatterns, session.lastUrl)) {
+      throw new Error(`plugin '${live.meta.id}' urlPatterns mismatch`);
+    }
+  }
+  return live;
+}
+
+function safeJsonDataExpr(payload: unknown): string {
+  const json = JSON.stringify(payload === undefined ? null : payload);
+  return `JSON.parse(${JSON.stringify(json)})`;
+}
+
 export class BridgeRouter {
   private readonly notifyWindows = new Map<string, number[]>();
 
   constructor(private readonly deps: BridgeRouterDeps) {}
 
-  private async resolveCall(session: SessionRef, requestId: number, payload: { ok: boolean; result?: unknown; error?: string }): Promise<void> {
+  private async resolveCall(
+    session: SessionRef,
+    requestId: number,
+    payload: { ok: boolean; result?: unknown; error?: string },
+    executionContextId?: number,
+    docGenAtStart?: number,
+  ): Promise<void> {
     if (!session.client.isOpen()) return;
-    const expr = `window[${JSON.stringify(this.deps.secrets.launch.resolverName)}]?.(${JSON.stringify(requestId)}, ${JSON.stringify(payload)})`;
+    if (docGenAtStart !== undefined && session.docGeneration !== docGenAtStart) return;
+    if (executionContextId !== undefined && session.isContextAlive && !session.isContextAlive(executionContextId)) {
+      return;
+    }
+    const expr = `window[${JSON.stringify(this.deps.secrets.launch.resolverName)}]?.(${JSON.stringify(requestId)}, ${safeJsonDataExpr(payload)})`;
     try {
-      await session.client.evaluate(expr, { awaitPromise: false, returnByValue: false, timeoutMs: 3000 });
+      await session.client.evaluate(expr, {
+        awaitPromise: false,
+        returnByValue: false,
+        timeoutMs: 3000,
+        ...(executionContextId !== undefined ? { contextId: executionContextId } : {}),
+      });
     } catch { /* target closed */ }
   }
 
-  async handleRawEnvelope(session: SessionRef, rawPayload: string): Promise<void> {
+  async handleRawEnvelope(
+    session: SessionRef,
+    rawPayload: string,
+    executionContextId?: number,
+  ): Promise<void> {
     if (Buffer.byteLength(rawPayload, 'utf8') > MAX_BRIDGE_ENVELOPE_BYTES) {
       this.deps.logger.warn('bridge', 'envelope exceeds 64KB cap — dropped');
+      return;
+    }
+
+    const docGenAtStart = session.docGeneration;
+    if (executionContextId !== undefined && session.isContextAlive && !session.isContextAlive(executionContextId)) {
       return;
     }
 
@@ -115,23 +188,29 @@ export class BridgeRouter {
     const identity = this.deps.secrets.authenticate(env['token']);
 
     if (kind === 'notify') {
-      this.handleNotify(op, identity, env['pluginId'], args);
+      this.handleNotify(op, identity, session, args);
       return;
     }
 
     if (requestId === undefined) return;
 
     if (!identity) {
-      await this.resolveCall(session, requestId, { ok: false, error: 'unauthorized bridge token' });
+      await this.resolveCall(
+        session,
+        requestId,
+        { ok: false, error: 'unauthorized bridge token' },
+        executionContextId,
+        docGenAtStart,
+      );
       return;
     }
 
     try {
       const result = await this.dispatchCall(session, identity, op, args);
-      await this.resolveCall(session, requestId, { ok: true, result });
+      await this.resolveCall(session, requestId, { ok: true, result }, executionContextId, docGenAtStart);
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
-      await this.resolveCall(session, requestId, { ok: false, error: message });
+      await this.resolveCall(session, requestId, { ok: false, error: message }, executionContextId, docGenAtStart);
     }
   }
 
@@ -152,13 +231,21 @@ export class BridgeRouter {
   private handleNotify(
     op: string,
     identity: TokenIdentity | null,
-    _declaredId: unknown,
+    session: SessionRef,
     args: Record<string, unknown>,
   ): void {
     if (op !== 'log') return;
     // Drop unauthenticated notify frames to prevent log forging.
     if (!identity) return;
-    const scope = identity.kind === 'framework' ? 'framework' : `plugin:${identity.plugin.meta.id}`;
+    let scope = 'framework';
+    if (identity.kind === 'plugin') {
+      try {
+        const live = resolveAuthoritativePlugin(this.deps.getBundles(), identity, session);
+        scope = `plugin:${live.meta.id}`;
+      } catch {
+        return;
+      }
+    }
     if (!this.allowNotify(scope)) return;
     const levelRaw = typeof args['level'] === 'string' ? args['level'] : 'info';
     const level = (levelRaw === 'debug' || levelRaw === 'info' || levelRaw === 'warn' || levelRaw === 'error')
@@ -178,12 +265,19 @@ export class BridgeRouter {
     op: string,
     args: Record<string, unknown>,
   ): Promise<unknown> {
+    const livePlugin =
+      identity.kind === 'plugin'
+        ? resolveAuthoritativePlugin(this.deps.getBundles(), identity, session)
+        : null;
+    const effectiveIdentity: TokenIdentity =
+      livePlugin ? { kind: 'plugin', plugin: livePlugin } : identity;
+
     switch (op) {
       case 'get_setup_id':
         return { setupId: this.deps.setupId };
 
       case 'logUserData': {
-        if (identity.kind !== 'framework') {
+        if (effectiveIdentity.kind !== 'framework') {
           throw new Error('logUserData requires framework identity');
         }
         const country = typeof args['country'] === 'string' && args['country'] ? args['country'] : '(none)';
@@ -196,37 +290,31 @@ export class BridgeRouter {
       }
 
       case 'config_read': {
-        if (!callerHasCapability(identity, 'configs')) {
+        if (!callerHasCapability(effectiveIdentity, 'configs')) {
           throw new Error('capability configs not granted');
         }
-        if (identity.kind !== 'plugin') {
+        if (effectiveIdentity.kind !== 'plugin') {
           throw new Error('config_read requires plugin identity');
         }
-        if (!this.deps.getBundles().plugins.some((p) => p.meta.id === identity.plugin.meta.id)) {
-          throw new Error('plugin_id not in current manifest');
-        }
         const name = typeof args['name'] === 'string' ? args['name'] : '';
-        const data = this.deps.configStore.read(identity.plugin.meta.id, name);
+        const data = this.deps.configStore.read(effectiveIdentity.plugin.meta.id, name);
         return { data };
       }
 
       case 'config_write': {
-        if (!callerHasCapability(identity, 'configs')) {
+        if (!callerHasCapability(effectiveIdentity, 'configs')) {
           throw new Error('capability configs not granted');
         }
-        if (identity.kind !== 'plugin') {
+        if (effectiveIdentity.kind !== 'plugin') {
           throw new Error('config_write requires plugin identity');
         }
-        if (!this.deps.getBundles().plugins.some((p) => p.meta.id === identity.plugin.meta.id)) {
-          throw new Error('plugin_id not in current manifest');
-        }
         const name = typeof args['name'] === 'string' ? args['name'] : '';
-        this.deps.configStore.write(identity.plugin.meta.id, name, args['data']);
+        this.deps.configStore.write(effectiveIdentity.plugin.meta.id, name, args['data']);
         return { ok: true };
       }
 
       case 'get_store_country': {
-        if (!callerHasCapability(identity, 'steam')) {
+        if (!callerHasCapability(effectiveIdentity, 'steam')) {
           throw new Error('capability steam not granted');
         }
         const steamId = typeof args['steamId'] === 'string' ? args['steamId'] : '';
@@ -235,7 +323,7 @@ export class BridgeRouter {
       }
 
       case 'set_store_country': {
-        if (identity.kind !== 'framework') {
+        if (effectiveIdentity.kind !== 'framework') {
           throw new Error('set_store_country requires framework identity');
         }
         const steamId = typeof args['steamId'] === 'string' ? args['steamId'] : '';
@@ -246,21 +334,21 @@ export class BridgeRouter {
       }
 
       case 'net_fetch': {
-        if (!callerHasCapability(identity, 'net')) {
+        if (!callerHasCapability(effectiveIdentity, 'net')) {
           throw new Error('capability net not granted');
         }
-        return await this.handleNetFetch(identity, args);
+        return await this.handleNetFetch(effectiveIdentity, args);
       }
 
       case 'bus.publish': {
-        if (!callerHasCapability(identity, 'bus')) {
+        if (!callerHasCapability(effectiveIdentity, 'bus')) {
           throw new Error('capability bus not granted');
         }
-        return await this.handleBusPublish(session, identity, args);
+        return await this.handleBusPublish(session, effectiveIdentity, args);
       }
 
       case 'listPageTargetIds': {
-        if (identity.kind !== 'framework') {
+        if (effectiveIdentity.kind !== 'framework') {
           throw new Error('listPageTargetIds requires framework identity');
         }
         const targets = await this.listTargets();
@@ -269,7 +357,7 @@ export class BridgeRouter {
       }
 
       case 'injectTabTitleOverride': {
-        if (identity.kind !== 'framework') {
+        if (effectiveIdentity.kind !== 'framework') {
           throw new Error('injectTabTitleOverride requires framework identity');
         }
         const url = typeof args['url'] === 'string' ? args['url'] : '';
@@ -284,7 +372,7 @@ export class BridgeRouter {
       }
 
       case 'setNativeWindowTitle': {
-        if (identity.kind !== 'framework') {
+        if (effectiveIdentity.kind !== 'framework') {
           throw new Error('setNativeWindowTitle requires framework identity');
         }
         const title = typeof args['title'] === 'string' ? args['title'] : '';
@@ -294,7 +382,7 @@ export class BridgeRouter {
           throw new Error('invalid geometry');
         }
         const fn = this.deps.setNativeTitleImpl ?? setNativeX11WindowTitle;
-        const ok = fn(title, g);
+        const ok = await fn(title, g);
         return { ok };
       }
 
@@ -317,7 +405,14 @@ export class BridgeRouter {
     if (parsed.username !== '' || parsed.password !== '') {
       throw new Error('net_fetch: userinfo not allowed');
     }
-    if (!callerAllowsHost(identity, parsed.hostname)) {
+    if (parsed.port !== '' && parsed.port !== '443') {
+      throw new Error(`net_fetch: non-default HTTPS port not allowed (${parsed.port})`);
+    }
+    const hostname = parsed.hostname.toLowerCase();
+    if (!hostname || isIP(hostname) !== 0 || !ALLOWED_HOST_RE.test(hostname)) {
+      throw new Error(`net_fetch: invalid target hostname (${parsed.hostname})`);
+    }
+    if (!callerAllowsHost(identity, hostname)) {
       throw new Error(`net_fetch: host not allowed: ${parsed.hostname}`);
     }
 
@@ -331,14 +426,15 @@ export class BridgeRouter {
       : 9000;
     const timeoutMs = Math.max(100, Math.min(9000, Math.floor(rawTimeout)));
 
-    const headers: Record<string, string> = {};
+    const headers = Object.create(null) as Record<string, string>;
     if (args['headers'] && typeof args['headers'] === 'object' && !Array.isArray(args['headers'])) {
       for (const [k, v] of Object.entries(args['headers'] as Record<string, unknown>)) {
         if (typeof v !== 'string') continue;
         if (/[\r\n]/.test(k) || /[\r\n]/.test(v)) continue;
         const lower = k.toLowerCase();
+        if (lower === '__proto__' || lower === 'constructor' || lower === 'prototype') continue;
         if (RESERVED_CALLER_HEADERS.has(lower) || lower.startsWith('x-booster')) continue;
-        headers[k] = v;
+        Object.defineProperty(headers, k, { value: v, enumerable: true, writable: true, configurable: true });
       }
     }
 
@@ -371,9 +467,11 @@ export class BridgeRouter {
     }
 
     const buf = await this.readResponseWithLimit(res, MAX_NET_RESPONSE_BYTES, timeoutMs);
-    const respHeaders: Record<string, string> = {};
+    const respHeaders = Object.create(null) as Record<string, string>;
     res.headers.forEach((val, key) => {
-      respHeaders[key.toLowerCase()] = val;
+      const lk = key.toLowerCase();
+      if (lk === '__proto__' || lk === 'constructor' || lk === 'prototype') return;
+      Object.defineProperty(respHeaders, lk, { value: val, enumerable: true, writable: true, configurable: true });
     });
     return {
       status: res.status,
@@ -456,14 +554,18 @@ export class BridgeRouter {
     }
 
     const dispatchName = this.deps.secrets.launch.busDispatchName;
-    const expr = `window[${JSON.stringify(dispatchName)}]?.(${JSON.stringify(topic)}, ${json})`;
+    const expr = `window[${JSON.stringify(dispatchName)}]?.(${JSON.stringify(topic)}, JSON.parse(${JSON.stringify(json)}))`;
     const deliveries: Promise<unknown>[] = [];
     for (const target of this.deps.getSessions()) {
       if (target.sessionId === sender.sessionId || target.kind === 'site') continue;
       if (!target.client.isOpen()) continue;
       deliveries.push(
-        target.client.evaluate(expr, { awaitPromise: false, returnByValue: false, timeoutMs: 2000 })
-          .catch(() => undefined),
+        target.client.evaluate(expr, {
+          awaitPromise: false,
+          returnByValue: false,
+          timeoutMs: 2000,
+          ...(target.primaryContextId !== undefined ? { contextId: target.primaryContextId } : {}),
+        }).catch(() => undefined),
       );
     }
     await Promise.all(deliveries);

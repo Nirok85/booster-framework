@@ -24,6 +24,17 @@ afterEach(() => {
   }
 });
 
+function lastPayloadString(evals: string[]): string {
+  const expr = evals.at(-1) ?? '';
+  const m = /JSON\.parse\(("(?:[^"\\]|\\.)*")\)/.exec(expr);
+  if (m) {
+    try {
+      return JSON.parse(m[1]!) as string;
+    } catch { /* fall back */ }
+  }
+  return expr;
+}
+
 class FakeCdpClient {
   open = true;
   evals: string[] = [];
@@ -150,14 +161,14 @@ describe('BridgeRouter & SecretRegistry', () => {
       sessions[0]!,
       JSON.stringify({ requestId: 1, token: 'bad-token', op: 'get_setup_id' }),
     );
-    expect(webClient.evals.at(-1)).toContain('"unauthorized bridge token"');
+    expect(lastPayloadString(webClient.evals)).toContain('"unauthorized bridge token"');
 
     // 2. Restricted plugin denied capability
     await router.handleRawEnvelope(
       sessions[0]!,
       JSON.stringify({ requestId: 2, token: tokLimited, op: 'config_read', args: { name: 'prefs' } }),
     );
-    expect(webClient.evals.at(-1)).toContain('capability configs not granted');
+    expect(lastPayloadString(webClient.evals)).toContain('capability configs not granted');
 
     // 3. Config write & read via bridge
     await router.handleRawEnvelope(
@@ -168,14 +179,14 @@ describe('BridgeRouter & SecretRegistry', () => {
       sessions[0]!,
       JSON.stringify({ requestId: 4, token: tokMain, op: 'config_read', args: { name: 'prefs' } }),
     );
-    expect(webClient.evals.at(-1)).toContain('"rate":1.5');
+    expect(lastPayloadString(webClient.evals)).toContain('"rate":1.5');
 
     // 4. bus.publish validates prefix & fans out to main + shared, skipping sender (web1) and site (site1)
     await router.handleRawEnvelope(
       sessions[0]!,
       JSON.stringify({ requestId: 5, token: tokMain, op: 'bus.publish', args: { topic: 'other.event', data: {} } }),
     );
-    expect(webClient.evals.at(-1)).toContain("topic must start with 'booster-checkout.'");
+    expect(lastPayloadString(webClient.evals)).toContain("topic must start with 'booster-checkout.'");
 
     const mainCountBefore = mainClient.evals.length;
     const webCountBefore = webClient.evals.length;
@@ -200,7 +211,7 @@ describe('BridgeRouter & SecretRegistry', () => {
         args: { url: 'https://evil.invalid/api' },
       }),
     );
-    expect(webClient.evals.at(-1)).toContain('host not allowed');
+    expect(lastPayloadString(webClient.evals)).toContain('host not allowed');
 
     fwVer = '1.9.9';
     await router.handleRawEnvelope(
@@ -292,7 +303,7 @@ describe('BridgeRouter & SecretRegistry', () => {
       sessions[0]!,
       JSON.stringify({ requestId: 12, token: tokMain, op: 'config_read', args: { name: 'prefs' } }),
     );
-    expect(webClient.evals.at(-1)).toContain('plugin_id not in current manifest');
+    expect(lastPayloadString(webClient.evals)).toContain('plugin_id not in current manifest');
   });
 
   test('M-1: net_fetch aborts streaming bodies >2MB and rejects oversized Content-Length before buffering', async () => {
@@ -354,14 +365,14 @@ describe('BridgeRouter & SecretRegistry', () => {
       session,
       JSON.stringify({ requestId: 1, token: tok, op: 'net_fetch', args: { url: 'https://steambalance.cc/big' } }),
     );
-    expect(webClient.evals.at(-1)).toContain('Content-Length too large');
+    expect(lastPayloadString(webClient.evals)).toContain('Content-Length too large');
 
     mode = 'stream';
     await router.handleRawEnvelope(
       session,
       JSON.stringify({ requestId: 2, token: tok, op: 'net_fetch', args: { url: 'https://steambalance.cc/stream' } }),
     );
-    expect(webClient.evals.at(-1)).toContain('response too large');
+    expect(lastPayloadString(webClient.evals)).toContain('response too large');
     expect(pulledChunks).toBeLessThanOrEqual(6);
     expect(streamCancelled).toBe(true);
   });
@@ -404,13 +415,13 @@ describe('SiteHost & validateSiteCall', () => {
       { client: siteClient as never },
       JSON.stringify({ requestId: 1, token: 'wrong', op: 'getSteamId', args: {} }),
     );
-    expect(siteClient.evals.at(-1)).toContain('unauthorized site bridge token');
+    expect(lastPayloadString(siteClient.evals)).toContain('unauthorized site bridge token');
 
     await host.handleRawEnvelope(
       { client: siteClient as never },
       JSON.stringify({ requestId: 2, token: secrets.launch.siteToken, op: 'getStoreCountry', args: {} }),
     );
-    expect(siteClient.evals.at(-1)).toContain('"result":"KZ"');
+    expect(lastPayloadString(siteClient.evals)).toContain('"result":"KZ"');
 
     await host.handleRawEnvelope(
       { client: siteClient as never },
@@ -418,7 +429,7 @@ describe('SiteHost & validateSiteCall', () => {
     );
     expect(mainClient.evals.at(-1)).toContain(secrets.launch.keysActivate);
     expect(mainClient.evals.at(-1)).toContain('"K1-K2-K3"');
-    expect(siteClient.evals.at(-1)).toContain('"activated":true');
+    expect(lastPayloadString(siteClient.evals)).toContain('"activated":true');
 
     // L-11: rate limit sensitive site calls (>5 activateKey calls inside window)
     for (let i = 0; i < 5; i++) {
@@ -427,6 +438,6 @@ describe('SiteHost & validateSiteCall', () => {
         JSON.stringify({ requestId: 10 + i, token: secrets.launch.siteToken, op: 'activateKey', args: { key: `K-${i}` } }),
       );
     }
-    expect(siteClient.evals.at(-1)).toContain('rate_limited');
+    expect(lastPayloadString(siteClient.evals)).toContain('rate_limited');
   });
 });

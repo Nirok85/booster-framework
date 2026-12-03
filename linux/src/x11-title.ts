@@ -1,4 +1,4 @@
-import { spawnSync } from 'node:child_process';
+import { spawn } from 'node:child_process';
 
 export interface WindowGeometry {
   x: number;
@@ -7,60 +7,133 @@ export interface WindowGeometry {
   h: number;
 }
 
-function runTool(bin: string, args: string[]): { ok: boolean; stdout: string } {
-  try {
-    const res = spawnSync(bin, args, { encoding: 'utf8', timeout: 1500 });
-    return { ok: res.status === 0, stdout: res.stdout ?? '' };
-  } catch {
-    return { ok: false, stdout: '' };
-  }
+const TITLE_RATE_LIMIT_MS = 120;
+const X11_CMD_TIMEOUT_MS = 800;
+
+let lastTitleDispatchAt = 0;
+let lastAppliedKey = '';
+let pendingPromise: Promise<boolean> | null = null;
+
+export function _resetX11TitleRateLimitForTests(): void {
+  lastTitleDispatchAt = 0;
+  lastAppliedKey = '';
+  pendingPromise = null;
 }
 
-export function parseGeometryOutput(raw: string): { x: number; y: number; w: number; h: number } | null {
-  const x = /X=(\d+)/.exec(raw);
-  const y = /Y=(\d+)/.exec(raw);
+function runCommandAsync(
+  cmd: string,
+  args: readonly string[],
+  timeoutMs: number = X11_CMD_TIMEOUT_MS,
+): Promise<{ ok: boolean; stdout: string }> {
+  return new Promise((resolve) => {
+    let stdout = '';
+    let settled = false;
+    let proc;
+    try {
+      proc = spawn(cmd, args, { stdio: ['ignore', 'pipe', 'ignore'] });
+    } catch {
+      resolve({ ok: false, stdout: '' });
+      return;
+    }
+
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      try { proc.kill('SIGKILL'); } catch { /* ignore */ }
+      resolve({ ok: false, stdout: '' });
+    }, timeoutMs);
+
+    proc.stdout?.setEncoding('utf8');
+    proc.stdout?.on('data', (chunk: string) => {
+      if (stdout.length < 32 * 1024) stdout += chunk;
+    });
+    proc.on('error', () => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve({ ok: false, stdout: '' });
+    });
+    proc.on('close', (code) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve({ ok: code === 0, stdout });
+    });
+  });
+}
+
+function parseGeometryOutput(raw: string): WindowGeometry | null {
+  const x = /X=(-?\d+)/.exec(raw);
+  const y = /Y=(-?\d+)/.exec(raw);
   const w = /WIDTH=(\d+)/.exec(raw);
   const h = /HEIGHT=(\d+)/.exec(raw);
   if (!x || !y || !w || !h) return null;
   return { x: Number(x[1]), y: Number(y[1]), w: Number(w[1]), h: Number(h[1]) };
 }
 
-export function findMatchingSteamWindowId(geometry: WindowGeometry): string | null {
-  if (!process.env['DISPLAY']) return null;
-  const search = runTool('xdotool', ['search', '--classname', 'steam']);
-  if (!search.ok) return null;
-  const ids = search.stdout.split(/\s+/).filter((s) => /^\d+$/.test(s));
-  if (ids.length === 0) return null;
-
-  let bestId: string | null = null;
-  let bestScore = Number.POSITIVE_INFINITY;
-
-  for (const wid of ids) {
-    const g = runTool('xdotool', ['getwindowgeometry', '--shell', wid]);
-    if (!g.ok) continue;
-    const parsed = parseGeometryOutput(g.stdout);
-    if (!parsed || parsed.w <= 0 || parsed.h <= 0) continue;
-    const score =
-      Math.abs(parsed.w - geometry.w) +
-      Math.abs(parsed.h - geometry.h) +
-      Math.abs(parsed.x - geometry.x) * 0.25 +
-      Math.abs(parsed.y - geometry.y) * 0.25;
-    if (score < bestScore) {
-      bestScore = score;
-      bestId = wid;
-    }
-  }
-  return bestScore <= 120 ? bestId : null;
-}
-
-export function setNativeX11WindowTitle(title: string, geometry: WindowGeometry): boolean {
+/**
+ * Sets _NET_WM_NAME / WM_NAME via asynchronous xdotool/xprop with geometry matching,
+ * deduplication, and rate limiting so X11 queries never block the event loop.
+ */
+export async function setNativeX11WindowTitle(title: string, geometry: WindowGeometry): Promise<boolean> {
   if (!process.env['DISPLAY']) return false;
-  if (!title || title.length > 200 || /[\r\n\0]/.test(title)) return false;
+  if (!title || title.length > 200 || /[\x00-\x1f\x7f]/.test(title)) return false;
 
-  const wid = findMatchingSteamWindowId(geometry);
-  if (!wid) return false;
+  const key = `${title}|${Math.round(geometry.x)}|${Math.round(geometry.y)}|${Math.round(geometry.w)}|${Math.round(geometry.h)}`;
+  const now = Date.now();
+  if (key === lastAppliedKey && now - lastTitleDispatchAt < 1000) {
+    return true;
+  }
+  if (now - lastTitleDispatchAt < TITLE_RATE_LIMIT_MS || pendingPromise) {
+    return false;
+  }
+  lastTitleDispatchAt = now;
 
-  const r1 = runTool('xdotool', ['set_window', '--name', title, wid]);
-  const r2 = runTool('xprop', ['-id', wid, '-f', '_NET_WM_NAME', '8u', '-set', '_NET_WM_NAME', title]);
-  return r1.ok || r2.ok;
+  const task = (async (): Promise<boolean> => {
+    const search = await runCommandAsync('xdotool', ['search', '--onlyvisible', '--class', 'steamwebhelper']);
+    if (!search.ok) return false;
+    const wids = search.stdout
+      .split(/\s+/)
+      .map((s) => s.trim())
+      .filter((s) => /^\d+$/.test(s))
+      .slice(0, 16);
+    if (wids.length === 0) return false;
+
+    let bestWid: string | null = null;
+    let bestScore = Number.POSITIVE_INFINITY;
+
+    for (const wid of wids) {
+      const geoRes = await runCommandAsync('xdotool', ['getwindowgeometry', '--shell', wid]);
+      if (!geoRes.ok) continue;
+      const g = parseGeometryOutput(geoRes.stdout);
+      if (!g) continue;
+      const score =
+        Math.abs(g.x - geometry.x) +
+        Math.abs(g.y - geometry.y) +
+        Math.abs(g.w - geometry.w) * 2 +
+        Math.abs(g.h - geometry.h) * 2;
+      if (score < bestScore) {
+        bestScore = score;
+        bestWid = wid;
+      }
+    }
+
+    if (!bestWid || bestScore > 480) return false;
+    const setRes = await runCommandAsync('xdotool', ['set_window', '--name', title, bestWid]);
+    if (!setRes.ok) return false;
+    await runCommandAsync('xprop', [
+      '-id', bestWid,
+      '-f', '_NET_WM_NAME', '8u',
+      '-set', '_NET_WM_NAME', title,
+    ]);
+    lastAppliedKey = key;
+    return true;
+  })();
+
+  pendingPromise = task;
+  try {
+    return await task;
+  } finally {
+    if (pendingPromise === task) pendingPromise = null;
+  }
 }

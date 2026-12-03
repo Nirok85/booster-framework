@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { randomBytes, randomUUID } from 'node:crypto';
@@ -61,6 +61,7 @@ export function resolveXdgPaths(env: NodeJS.ProcessEnv = process.env, home: stri
 }
 
 export function ensureDirectories(paths: LinuxPaths): void {
+  const currentUid = typeof process.getuid === 'function' ? process.getuid() : undefined;
   for (const dir of [
     paths.dataDir,
     paths.configDir,
@@ -69,7 +70,25 @@ export function ensureDirectories(paths: LinuxPaths): void {
     paths.cacheDir,
     paths.bundlesDir,
   ]) {
-    if (!existsSync(dir)) mkdirSync(dir, { recursive: true, mode: 0o700 });
+    let st: ReturnType<typeof lstatSync> | null = null;
+    try {
+      st = lstatSync(dir);
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException)?.code !== 'ENOENT') throw err;
+    }
+    if (!st) {
+      mkdirSync(dir, { recursive: true, mode: 0o700 });
+      continue;
+    }
+    if (st.isSymbolicLink() || !st.isDirectory()) {
+      throw new Error(`Refusing non-directory or symlink application path: ${dir}`);
+    }
+    if (currentUid !== undefined && st.uid !== currentUid) {
+      throw new Error(`Directory ${dir} is not owned by current uid ${currentUid} (owner=${st.uid})`);
+    }
+    if ((st.mode & 0o077) !== 0) {
+      chmodSync(dir, 0o700);
+    }
   }
 }
 

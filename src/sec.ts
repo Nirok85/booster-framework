@@ -16,6 +16,7 @@ export interface SecContext {
   resolverName?: string;
   busDispatchName?: string;
   relaySecret?: string;
+  tabbedShellToken?: string;
   /** Per-launch secret name for the JS keys-activate global. When set, the
    *  main-shell bootstrap registers `window[keysActivate]` as a non-enumerable
    *  delegate to `api.keys.activate` so the native host.activateKey handler
@@ -58,6 +59,9 @@ export function readAndConsumeSec(): SecContext {
   const relaySecret = typeof secObj['relaySecret'] === 'string'
     ? secObj['relaySecret']
     : undefined;
+  const tabbedShellToken = typeof secObj['tabbedShellToken'] === 'string'
+    ? secObj['tabbedShellToken']
+    : undefined;
   const keysActivate = typeof secObj['keysActivate'] === 'string'
     ? secObj['keysActivate']
     : undefined;
@@ -71,5 +75,15 @@ export function readAndConsumeSec(): SecContext {
     ? secObj['friendsData']
     : undefined;
   delete obj['_sec'];
-  return { frameworkToken, resolverName, busDispatchName, relaySecret, keysActivate, rateAccountData, keysPurchase, friendsData };
+  return {
+    frameworkToken,
+    resolverName,
+    busDispatchName,
+    relaySecret,
+    tabbedShellToken,
+    keysActivate,
+    rateAccountData,
+    keysPurchase,
+    friendsData,
+  };
 }

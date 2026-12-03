@@ -170,39 +170,65 @@ export function filterEligiblePlugins(args: {
  */
 const PLUGIN_REGISTER_WAIT_MAX_MS = 2000;
 const PLUGIN_REGISTER_POLL_MS = 10;
+
+const pluginOutcomesBySb = new WeakMap<SbApi, readonly PluginInitOutcome[]>();
+
+export function getPluginOutcomes(sb: SbApi): readonly PluginInitOutcome[] | undefined {
+  return pluginOutcomesBySb.get(sb);
+}
+
+export function clearPluginOutcomes(sb: SbApi): void {
+  pluginOutcomesBySb.delete(sb);
+}
+
 async function waitForExpectedRegistrations(
   registry: PluginRegistry,
   expectedIds: Set<string>,
+  signal?: AbortSignal,
 ): Promise<void> {
-  if (expectedIds.size === 0) return;
+  if (expectedIds.size === 0 || signal?.aborted) return;
   const deadline = Date.now() + PLUGIN_REGISTER_WAIT_MAX_MS;
   for (;;) {
-    // Use authoritativeId so injector-assigned ids are matched correctly.
+    if (signal?.aborted) return;
     const have = new Set(registry.listEntries().map((e) => e.authoritativeId));
     let missing = 0;
     for (const id of expectedIds) if (!have.has(id)) missing++;
     if (missing === 0) return;
     if (Date.now() >= deadline) return;
-    await new Promise((r) => setTimeout(r, PLUGIN_REGISTER_POLL_MS));
+    await new Promise<void>((r) => {
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const onAbort = () => {
+        if (timer !== undefined) clearTimeout(timer);
+        r();
+      };
+      if (signal) signal.addEventListener('abort', onAbort, { once: true });
+      timer = setTimeout(() => {
+        if (signal) signal.removeEventListener('abort', onAbort);
+        r();
+      }, PLUGIN_REGISTER_POLL_MS);
+    });
   }
 }
 
-export async function drainPluginsOnReady(args: DrainPluginsArgs): Promise<PluginInitOutcome[]> {
-  const log = args.log ?? defaultDrainLog;
-  const { registry, manifest, realSb, bridge, currentUrl } = args;
+export interface DrainPluginsArgsWithSignal extends DrainPluginsArgs {
+  signal?: AbortSignal;
+}
 
-  if (!manifest) {
-    log.warn('__SB_PLUGINS_MANIFEST__ missing — plugins disabled this session');
-    (realSb as SbApiWithOutcomes)._pluginOutcomes = [];
+export async function drainPluginsOnReady(args: DrainPluginsArgsWithSignal): Promise<PluginInitOutcome[]> {
+  const log = args.log ?? defaultDrainLog;
+  const { registry, manifest, realSb, bridge, currentUrl, signal } = args;
+
+  if (signal?.aborted) {
+    pluginOutcomesBySb.set(realSb, []);
     return [];
   }
 
-  // Wait for the bundles named in the manifest (filtered to ones expected
-  // to run in this contextKind) to call sb.plugins.register. Closes the
-  // microtask-vs-separate-Runtime.evaluate race. Subtract user-disabled
-  // non-required plugins so a disabled bundle (which C++ never injects)
-  // doesn't extend the wait to the full safety-timeout; mirrors the
-  // required-carve-out filterEligiblePlugins applies downstream.
+  if (!manifest) {
+    log.warn('__SB_PLUGINS_MANIFEST__ missing — plugins disabled this session');
+    pluginOutcomesBySb.set(realSb, []);
+    return [];
+  }
+
   const currentKindEarly = manifest.contextKind as ContextKind;
   const userDisabled = new Set(manifest.userDisabledPlugins);
   const expectedIds = new Set(
@@ -211,7 +237,11 @@ export async function drainPluginsOnReady(args: DrainPluginsArgs): Promise<Plugi
       .filter((p) => !userDisabled.has(p.id) || p.required)
       .map((p) => p.id),
   );
-  await waitForExpectedRegistrations(registry, expectedIds);
+  await waitForExpectedRegistrations(registry, expectedIds, signal);
+  if (signal?.aborted) {
+    pluginOutcomesBySb.set(realSb, []);
+    return [];
+  }
 
   const eligible = filterEligiblePlugins({ registry, manifest, currentUrl, log });
   const eligibleBundles = eligible.map((e) => e.bundle);
@@ -276,9 +306,20 @@ export async function drainPluginsOnReady(args: DrainPluginsArgs): Promise<Plugi
       log: createPluginLog(authoritativeId, (op, pid, args2) => tb.notify(op, pid, args2 as object)),
       signal: pluginScope.signal,
     };
-  });
+  }, signal);
 
-  (realSb as SbApiWithOutcomes)._pluginOutcomes = outcomes;
+  if (signal?.aborted) {
+    await Promise.all(
+      outcomes.map(async (o) => {
+        if (o.cleanup) {
+          try { await o.cleanup(); } catch { /* swallow */ }
+        }
+      }),
+    );
+    pluginOutcomesBySb.set(realSb, []);
+    return [];
+  }
+  pluginOutcomesBySb.set(realSb, outcomes);
   return outcomes;
 }
 

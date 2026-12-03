@@ -40,6 +40,7 @@ export interface WindowTracking {
   popup: SteamPopupInstance;
   popupWin: SteamPopupWindow;
   pollHandle: number;
+  windowGen?: number;
   /** Режим контента — url-окна доставляются обёрткой, не relay. */
   contentMode: 'url' | 'html';
   /** Set by handleClose ('caller') or handleUserClose ('user') BEFORE the
@@ -107,6 +108,7 @@ export function makeWindowHandlers(args: {
   relaySecret?: string;
 }) {
   const { bc, scope, popups, windows, pendingAttaches, relaySecret } = args;
+  let nextWindowGen = 1;
 
   // Defense-in-depth: an id is "taken" if EITHER an active attachPopup
   // (including one waiting for the cold-start pool) OR another open-window
@@ -116,24 +118,24 @@ export function makeWindowHandlers(args: {
     return popups.has(id) || windows.has(id) || pendingAttaches?.has(id) === true;
   }
 
-  function emitCloseEvent(windowId: string, reason: WindowCloseEvent['reason']): void {
-    bc.postMessage({ kind: 'window-close-event', windowId, reason });
+  function emitCloseEvent(windowId: string, reason: WindowCloseEvent['reason'], windowGen?: number): void {
+    bc.postMessage({
+      kind: 'window-close-event',
+      windowId,
+      ...(windowGen !== undefined ? { windowGen } : {}),
+      reason,
+    });
   }
 
-  function armCloseDetection(popup: SteamPopupInstance, windowId: string): number {
-    // Two close-detection paths checked together: Steam's own
-    // popup.BIsClosed() and the underlying CEF window's `closed` flag.
-    // They can disagree — an externally-killed CEF window flips
-    // m_popup.closed to true without going through Steam's Close path,
-    // so BIsClosed stays false. Trust the OR.
+  function armCloseDetection(popup: SteamPopupInstance, windowId: string, expectedGen: number): number {
     const handle = scope.setInterval(() => {
       if (popup.BIsClosed?.() === true || popup.m_popup?.closed) {
         const tracked = windows.get(windowId);
         scope.clearInterval(handle);
-        if (!tracked) return;
+        if (!tracked || tracked.windowGen !== expectedGen) return;
         const reason = tracked.lastReason ?? 'crash';
         windows.delete(windowId);
-        emitCloseEvent(windowId, reason);
+        emitCloseEvent(windowId, reason, tracked.windowGen);
       }
     }, CLOSE_POLL_MS);
     return handle;
@@ -191,11 +193,13 @@ export function makeWindowHandlers(args: {
 
     if (!created) return rejectOpen(req, 'createSteamWindow returned null');
 
-    const pollHandle = armCloseDetection(created.popup, req.windowId);
+    const windowGen = nextWindowGen++;
+    const pollHandle = armCloseDetection(created.popup, req.windowId, windowGen);
     windows.set(req.windowId, {
       popup: created.popup,
       popupWin: created.popupWin,
       pollHandle,
+      windowGen,
       contentMode: hasUrl ? 'url' : 'html',
     });
 
@@ -203,6 +207,7 @@ export function makeWindowHandlers(args: {
       kind: 'window-opened',
       requestId: req.requestId,
       windowId:  req.windowId,
+      windowGen,
       effectiveWidth: w,
       effectiveHeight: h,
     };
@@ -212,13 +217,13 @@ export function makeWindowHandlers(args: {
   function handleShow(msg: WindowShowRequest): void {
     const t = windows.get(msg.windowId); if (!t) return;
     try { t.popupWin.SteamClient?.Window?.ShowWindow?.(); } catch {}
-    bc.postMessage({ kind: 'window-show-event', windowId: msg.windowId });
+    bc.postMessage({ kind: 'window-show-event', windowId: msg.windowId, windowGen: t.windowGen });
   }
 
   function handleHide(msg: WindowHideRequest): void {
     const t = windows.get(msg.windowId); if (!t) return;
     try { t.popupWin.SteamClient?.Window?.HideWindow?.(); } catch {}
-    bc.postMessage({ kind: 'window-hide-event', windowId: msg.windowId });
+    bc.postMessage({ kind: 'window-hide-event', windowId: msg.windowId, windowGen: t.windowGen });
   }
 
   function handleBring(msg: WindowBringRequest): void {
@@ -241,7 +246,7 @@ export function makeWindowHandlers(args: {
     t.lastReason = reason;
     scope.clearInterval(t.pollHandle);
     windows.delete(windowId);
-    emitCloseEvent(windowId, reason);
+    emitCloseEvent(windowId, reason, t.windowGen);
   }
 
   function handleClose(msg: WindowCloseRequest): void {
@@ -270,15 +275,13 @@ export function makeWindowHandlers(args: {
     // + само-эхо в on('message') отправителя. html-окна (srcdoc same-origin
     // слушает sb_cmd напрямую) ре-броадкастим как раньше.
     if (t.contentMode === 'url') return;
-    bc.postMessage({ kind: 'window-message', windowId: msg.windowId, data: msg.data });
+    bc.postMessage({ kind: 'window-message', windowId: msg.windowId, windowGen: t.windowGen, data: msg.data });
   }
 
   function teardownAll(): void {
     for (const [windowId, t] of windows) {
       try { destroyPopup(t.popup, t.popupWin); } catch {}
-      // Preserve lastReason if set: a caller-close fired just before scope
-      // abort must still propagate reason='caller', not 'teardown'.
-      emitCloseEvent(windowId, t.lastReason ?? 'teardown');
+      emitCloseEvent(windowId, t.lastReason ?? 'teardown', t.windowGen);
     }
     windows.clear();
     // Polling handles auto-clear via scope abort (fires after this teardown

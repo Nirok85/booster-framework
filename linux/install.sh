@@ -30,7 +30,7 @@ for arg in "$@"; do
       cat <<EOF
 Usage: ./install.sh [options]
   --prefix=<dir>   Install binaries under <dir>/bin (default: ~/.local)
-  --no-plugins     Skip building sibling ../booster-plugins packages
+  --no-plugins     Skip building and installing sibling ../booster-plugins packages
   --uninstall      Remove installed binaries, desktop entry, and bundle data (preserves encrypted user configs)
 EOF
       exit 0
@@ -83,9 +83,9 @@ if [ "$SKIP_PLUGINS" -eq 0 ] && [ -n "$PLUGINS_REPO" ]; then
   cd "$PLUGINS_REPO"
   bun install --frozen-lockfile
   bun run gen-strings
-  bun run build
+  SB_PRODUCTION=1 bun run build
 else
-  echo "[3/4] Skipping booster-plugins build."
+  echo "[3/4] Skipping booster-plugins build and install."
 fi
 
 echo "[4/4] Installing binaries, bundles, and desktop integration..."
@@ -99,7 +99,10 @@ install -m 644 "$SCRIPT_DIR/resources/site_bridge.js" "$DATA_DIR/resources/site_
 install -m 644 "$SCRIPT_DIR/strings/ru.json" "$DATA_DIR/strings/ru.json"
 install -m 644 "$SCRIPT_DIR/desktop/steambooster.svg" "$ICON_DIR/steambooster.svg"
 
-if [ -n "$PLUGINS_REPO" ] && [ -d "$PLUGINS_REPO/packages" ]; then
+# Remove stale plugin artifacts before installing current bundles (or when --no-plugins is active).
+rm -f "$DATA_DIR/bundles/plugins"/*.js "$DATA_DIR/bundles/plugins"/*.meta.json
+
+if [ "$SKIP_PLUGINS" -eq 0 ] && [ -n "$PLUGINS_REPO" ] && [ -d "$PLUGINS_REPO/packages" ]; then
   for pkg_out in "$PLUGINS_REPO"/packages/*/out; do
     [ -d "$pkg_out" ] || continue
     for file in "$pkg_out"/*.js "$pkg_out"/*.meta.json; do
@@ -109,21 +112,71 @@ if [ -n "$PLUGINS_REPO" ] && [ -d "$PLUGINS_REPO/packages" ]; then
   done
 fi
 
-EXEC_CMD="$BIN_DIR/steambooster-linux --launch --restart-steam"
+desktop_string_escape() {
+  local s="$1" out="" i ch
+  for ((i = 0; i < ${#s}; i++)); do
+    ch="${s:i:1}"
+    if [ "$ch" = '\' ]; then
+      out+='\\'
+    else
+      out+="$ch"
+    fi
+  done
+  printf '%s' "$out"
+}
+
+desktop_exec_quote() {
+  local s="$1" out="" i ch
+  for ((i = 0; i < ${#s}; i++)); do
+    ch="${s:i:1}"
+    case "$ch" in
+      '%') out+='%%' ;;
+      '\') out+='\\\\' ;;
+      '"') out+='\\"' ;;
+      '$') out+='\\$' ;;
+      '`') out+='\\`' ;;
+      *)   out+="$ch" ;;
+    esac
+  done
+  printf '"%s"' "$out"
+}
+
+CLI_BIN_QUOTED="$(desktop_exec_quote "$BIN_DIR/steambooster-linux")"
+EXEC_CMD="$CLI_BIN_QUOTED --launch --restart-steam"
 TERMINAL="true"
 
 if command -v python3 >/dev/null 2>&1 && python3 -c "import PyQt5" >/dev/null 2>&1; then
   install -m 755 "$SCRIPT_DIR/desktop/steambooster_tray.py" "$BIN_DIR/steambooster-tray"
-  EXEC_CMD="$BIN_DIR/steambooster-tray --start"
+  TRAY_BIN_QUOTED="$(desktop_exec_quote "$BIN_DIR/steambooster-tray")"
+  EXEC_CMD="$TRAY_BIN_QUOTED --start"
   TERMINAL="false"
 fi
 
-sed \
-  -e "s|@EXEC_CMD@|$EXEC_CMD|g" \
-  -e "s|@CLI_BIN@|$BIN_DIR/steambooster-linux|g" \
-  -e "s|@ICON_PATH@|$ICON_DIR/steambooster.svg|g" \
-  -e "s|@TERMINAL@|$TERMINAL|g" \
-  "$SCRIPT_DIR/desktop/steambooster.desktop.in" > "$APPLICATIONS_DIR/steambooster.desktop"
+ICON_PATH_ESCAPED="$(desktop_string_escape "$ICON_DIR/steambooster.svg")"
+
+SB_EXEC_CMD="$EXEC_CMD" \
+SB_CLI_BIN="$CLI_BIN_QUOTED" \
+SB_ICON_PATH="$ICON_PATH_ESCAPED" \
+SB_TERMINAL="$TERMINAL" \
+awk '
+function replace_all(str, needle, repl,    idx, res, nlen) {
+  res = ""
+  nlen = length(needle)
+  while ((idx = index(str, needle)) > 0) {
+    res = res substr(str, 1, idx - 1) repl
+    str = substr(str, idx + nlen)
+  }
+  return res str
+}
+{
+  line = $0
+  line = replace_all(line, "@EXEC_CMD@", ENVIRON["SB_EXEC_CMD"])
+  line = replace_all(line, "@CLI_BIN@", ENVIRON["SB_CLI_BIN"])
+  line = replace_all(line, "@ICON_PATH@", ENVIRON["SB_ICON_PATH"])
+  line = replace_all(line, "@TERMINAL@", ENVIRON["SB_TERMINAL"])
+  print line
+}
+' "$SCRIPT_DIR/desktop/steambooster.desktop.in" > "$APPLICATIONS_DIR/steambooster.desktop"
 chmod 644 "$APPLICATIONS_DIR/steambooster.desktop"
 
 if command -v update-desktop-database >/dev/null 2>&1; then

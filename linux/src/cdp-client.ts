@@ -1,9 +1,12 @@
 export type CdpEventHandler = (params: Record<string, unknown>) => void;
 
+type ConnectState = 'idle' | 'connecting' | 'open' | 'closed';
+
 export class CdpClient {
   private ws: WebSocket | null = null;
   private nextId = 1;
   private closed = false;
+  private connectState: ConnectState = 'idle';
   private readonly pending = new Map<
     number,
     { resolve: (v: unknown) => void; reject: (e: Error) => void; timer: ReturnType<typeof setTimeout> }
@@ -14,29 +17,60 @@ export class CdpClient {
   constructor(private readonly wsUrl: string) {}
 
   async connect(timeoutMs: number = 5000): Promise<void> {
-    if (this.ws) return;
+    if (this.connectState === 'open' && this.ws && !this.closed) return;
+    if (this.connectState !== 'idle') {
+      throw new Error(`CDP cannot connect from state '${this.connectState}'`);
+    }
+    this.connectState = 'connecting';
     await new Promise<void>((resolve, reject) => {
       const ws = new WebSocket(this.wsUrl);
-      const timer = setTimeout(() => {
+      let settled = false;
+      const failConnect = (err: Error) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        if (this.connectState !== 'closed') {
+          this.connectState = 'closed';
+          this.closed = true;
+        }
+        this.ws = null;
         try { ws.close(); } catch { /* ignore */ }
-        reject(new Error(`CDP connect timeout: ${this.wsUrl}`));
+        reject(err);
+      };
+
+      const timer = setTimeout(() => {
+        failConnect(new Error(`CDP connect timeout: ${this.wsUrl}`));
       }, timeoutMs);
 
       ws.addEventListener('open', () => {
+        if (settled || this.connectState !== 'connecting' || this.closed) {
+          try { ws.close(); } catch { /* ignore */ }
+          return;
+        }
+        settled = true;
         clearTimeout(timer);
+        this.connectState = 'open';
         this.ws = ws;
         resolve();
       });
       ws.addEventListener('error', () => {
-        clearTimeout(timer);
-        reject(new Error(`CDP connect failed: ${this.wsUrl}`));
+        if (!settled) {
+          failConnect(new Error(`CDP connect failed: ${this.wsUrl}`));
+        } else {
+          this.handleDisconnect();
+        }
       });
       ws.addEventListener('message', (ev) => {
+        if (this.connectState !== 'open') return;
         this.handleRawMessage(String(ev.data));
       });
       ws.addEventListener('close', () => {
         clearTimeout(timer);
-        this.handleDisconnect();
+        if (!settled) {
+          failConnect(new Error(`CDP socket closed during connect: ${this.wsUrl}`));
+        } else {
+          this.handleDisconnect();
+        }
       });
     });
   }
@@ -75,6 +109,7 @@ export class CdpClient {
 
   private handleDisconnect(): void {
     this.ws = null;
+    this.connectState = 'closed';
     for (const [id, entry] of this.pending) {
       clearTimeout(entry.timer);
       entry.reject(new Error('CDP connection closed'));
@@ -89,7 +124,7 @@ export class CdpClient {
   }
 
   isOpen(): boolean {
-    return this.ws !== null && !this.closed;
+    return this.connectState === 'open' && this.ws !== null && !this.closed;
   }
 
   on(method: string, cb: CdpEventHandler): () => void {
@@ -143,7 +178,7 @@ export class CdpClient {
 
   async evaluate<T = unknown>(
     expression: string,
-    opts?: { awaitPromise?: boolean; returnByValue?: boolean; timeoutMs?: number },
+    opts?: { awaitPromise?: boolean; returnByValue?: boolean; timeoutMs?: number; contextId?: number },
   ): Promise<T> {
     const res = await this.call<{
       result?: { value?: T; description?: string };
@@ -154,6 +189,7 @@ export class CdpClient {
         expression,
         awaitPromise: opts?.awaitPromise ?? false,
         returnByValue: opts?.returnByValue ?? true,
+        ...(opts?.contextId !== undefined ? { contextId: opts.contextId } : {}),
       },
       opts?.timeoutMs ?? 15000,
     );
@@ -169,6 +205,7 @@ export class CdpClient {
   close(): void {
     if (this.closed) return;
     this.closed = true;
+    this.connectState = 'closed';
     for (const [id, entry] of this.pending) {
       clearTimeout(entry.timer);
       entry.reject(new Error('CDP client closed'));

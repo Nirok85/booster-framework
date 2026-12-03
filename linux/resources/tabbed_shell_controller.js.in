@@ -1,6 +1,7 @@
 (() => {
   const CSS_TEMPLATE = __SB_EW_CSS_LITERAL__;
   const DEFAULT_TITLE = '@SB_INJECTOR_TABBED_SHELL_DEFAULT_TITLE@';
+  const CONTROLLER_TOKEN = /* __SB_EW_CTRL_TOKEN__ */ "";
   const STATE_BC = new BroadcastChannel('sb_cmd');
 
   let lastSentTitle = null;
@@ -60,6 +61,7 @@
         kind: 'external-window-native-title-request',
         title,
         geometry: getCurrentGeometry(),
+        ...(CONTROLLER_TOKEN ? { __sbewtok: CONTROLLER_TOKEN } : {}),
       });
     } catch { /* channel closed */ }
   }
@@ -143,6 +145,9 @@
     applyState(m);
   });
   try {
-    STATE_BC.postMessage({ kind: 'external-window-state-request' });
+    STATE_BC.postMessage({
+      kind: 'external-window-state-request',
+      ...(CONTROLLER_TOKEN ? { __sbewtok: CONTROLLER_TOKEN } : {}),
+    });
   } catch { /* ignore */ }
 })();

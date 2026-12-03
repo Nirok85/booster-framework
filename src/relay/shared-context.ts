@@ -1,6 +1,7 @@
 import {
   POPUP_ID_RE,
   POPUP_HTML_MAX_BYTES,
+  WINDOW_MESSAGE_MAX_BYTES,
   type RelayMessage,
   type AttachPopupRequest,
   type PopupShowRequest,
@@ -166,6 +167,11 @@ interface PopupEntry {
   width: number;
   height: number;
   hideOnBlur: boolean;
+  popupGen: number;
+  instanceToken: string;
+  port: MessagePort | null;
+  pendingOutbound: unknown[];
+  cleanupTransport: () => void;
   // Handle returned by scope.setInterval — kept here so handlePopupDestroy
   // (and the reuse-path failure branch) can stop the poll BEFORE scope
   // abort. On scope abort, the scope's own cleanup also clears it
@@ -286,6 +292,117 @@ export function startRelay(scope: ScopeApi, sec?: SecContext): () => void {
   // new popup per attach quickly accumulates orphan native windows on rapid
   // steambooster restarts (we shipped 11 of them before this fix landed).
   const popups = new Map<string, PopupEntry>();
+  let nextPopupGen = 1;
+  const _TextEncoder = new TextEncoder();
+
+  function makeInstanceToken(): string {
+    if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+      return crypto.randomUUID();
+    }
+    return `${Date.now().toString(36)}_${Math.random().toString(36).slice(2)}`;
+  }
+
+  function getExpectedPopupOrigin(): string {
+    try {
+      const origin = typeof window !== 'undefined' ? window.location?.origin : '';
+      return origin && origin !== 'null' ? origin : '*';
+    } catch {
+      return '*';
+    }
+  }
+
+  function bindPopupTransport(entry: PopupEntry, popupId: string): void {
+    entry.cleanupTransport();
+    if (typeof MessageChannel !== 'function' || typeof entry.win?.addEventListener !== 'function') {
+      return;
+    }
+    let portBound = false;
+    const expectedOrigin = getExpectedPopupOrigin();
+    const onHello = (ev: MessageEvent) => {
+      if (portBound) return;
+      const d = ev?.data as { kind?: unknown; popupId?: unknown } | null;
+      if (!d || typeof d !== 'object') return;
+      if (d.kind !== 'sb-popup-hello' || d.popupId !== popupId) return;
+      if (ev.source !== undefined && ev.source !== null && ev.source !== entry.win) return;
+      if (
+        expectedOrigin !== '*' &&
+        typeof ev.origin === 'string' &&
+        ev.origin.length > 0 &&
+        ev.origin !== expectedOrigin
+      ) {
+        return;
+      }
+      portBound = true;
+      const mc = new MessageChannel();
+      entry.port = mc.port1;
+      mc.port1.onmessage = (portEv: MessageEvent) => {
+        if (tornDown || popups.get(popupId) !== entry) return;
+        const pMsg = portEv?.data as { kind?: unknown; popupId?: unknown; data?: unknown } | null;
+        if (!pMsg || typeof pMsg !== 'object' || pMsg.kind !== 'popup-message') return;
+        if (pMsg.popupId !== undefined && pMsg.popupId !== popupId) return;
+        let cleanData: unknown = null;
+        try {
+          const json = JSON.stringify(pMsg.data === undefined ? null : pMsg.data);
+          if (typeof json !== 'string' || _TextEncoder.encode(json).length > WINDOW_MESSAGE_MAX_BYTES) {
+            return;
+          }
+          cleanData = JSON.parse(json);
+        } catch {
+          return;
+        }
+        post({
+          kind: 'popup-message',
+          popupId,
+          popupGen: entry.popupGen,
+          instanceToken: entry.instanceToken,
+          data: cleanData,
+        });
+      };
+      try {
+        mc.port1.start?.();
+      } catch { /* ignore */ }
+      try {
+        entry.win.postMessage(
+          {
+            kind: 'sb-popup-bridge',
+            popupId,
+            popupGen: entry.popupGen,
+            instanceToken: entry.instanceToken,
+          },
+          expectedOrigin,
+          [mc.port2],
+        );
+      } catch {
+        try { mc.port1.close(); } catch { /* ignore */ }
+        try { mc.port2.close(); } catch { /* ignore */ }
+        entry.port = null;
+        portBound = false;
+        return;
+      }
+      const queued = entry.pendingOutbound.splice(0);
+      for (const item of queued) {
+        try {
+          mc.port1.postMessage({
+            kind: 'popup-postMessage',
+            popupId,
+            popupGen: entry.popupGen,
+            data: item,
+          });
+        } catch { /* ignore */ }
+      }
+    };
+    entry.win.addEventListener('message', onHello as EventListener);
+    entry.cleanupTransport = () => {
+      try {
+        entry.win.removeEventListener?.('message', onHello as EventListener);
+      } catch { /* ignore */ }
+      if (entry.port) {
+        try { entry.port.close(); } catch { /* ignore */ }
+        entry.port = null;
+      }
+      entry.pendingOutbound.length = 0;
+    };
+  }
   // Per-window tracking — shared with makeWindowHandlers so attach-popup's
   // idTaken can also see open windows (single-namespace: one id at a time).
   const windows = new Map<string, WindowTracking>();
@@ -433,6 +550,7 @@ export function startRelay(scope: ScopeApi, sec?: SecContext): () => void {
     mwbmStore: initialMwbmStore,
     bridge: relayBridge,
     relaySecret,
+    controllerSecret: sec?.tabbedShellToken,
   });
   if (!initialMwbmStore) {
     (function installExternalWindowStoreWhenReady(): void {
@@ -509,7 +627,7 @@ export function startRelay(scope: ScopeApi, sec?: SecContext): () => void {
     try { sc?.SetKeyFocus?.(true); } catch { /* */ }
     entry.lastStateChangeAt = performance.now();
     entry.visible = true;
-    post({ kind: 'popup-show-event', popupId });
+    post({ kind: 'popup-show-event', popupId, popupGen: entry.popupGen });
   }
 
   function hidePopupNative(entry: PopupEntry, popupId: string, emitEvent: boolean): void {
@@ -519,7 +637,7 @@ export function startRelay(scope: ScopeApi, sec?: SecContext): () => void {
     entry.visible = false;
     entry.lastStateChangeAt = performance.now();
     if (emitEvent) {
-      post({ kind: 'popup-hide-event', popupId });
+      post({ kind: 'popup-hide-event', popupId, popupGen: entry.popupGen });
     }
   }
 
@@ -543,6 +661,9 @@ export function startRelay(scope: ScopeApi, sec?: SecContext): () => void {
     if (!existing || existing.popup.BIsClosed?.() || existing.win.closed) return false;
 
     // Reuse fast-path: update content inline without re-running CEF warmup.
+    existing.cleanupTransport();
+    existing.popupGen = nextPopupGen++;
+    existing.instanceToken = makeInstanceToken();
     let rewriteOk = false;
     try {
       existing.win.document.open();
@@ -557,6 +678,7 @@ export function startRelay(scope: ScopeApi, sec?: SecContext): () => void {
       // next attach builds a fresh popup, and surface the error now instead
       // of letting the caller's `await` resolve happily and then break on the
       // next show.
+      existing.cleanupTransport();
       if (existing.blurPollHandle !== null) clearInterval(existing.blurPollHandle);
       destroyPopup(existing.popup, existing.win);
       popups.delete(msg.popupId);
@@ -572,10 +694,13 @@ export function startRelay(scope: ScopeApi, sec?: SecContext): () => void {
     existing.height = msg.height;
     existing.hideOnBlur = msg.hideOnBlur;
     existing.lastStateChangeAt = 0; // reset gate stamp — fresh content / re-attach is semantically a new popup
+    bindPopupTransport(existing, msg.popupId);
     post({
       kind: 'popup-attached',
       requestId: msg.requestId,
       popupId: msg.popupId,
+      popupGen: existing.popupGen,
+      instanceToken: existing.instanceToken,
     });
     return true;
   }
@@ -780,21 +905,30 @@ export function startRelay(scope: ScopeApi, sec?: SecContext): () => void {
         }, BLUR_POLL_MS);
       }
 
-      popups.set(msg.popupId, {
+      const entry: PopupEntry = {
         popup: popup as SteamPopupInstance,
         win: popupWin as SteamPopupWindow,
         visible: false,
         width: msg.width,
         height: msg.height,
         hideOnBlur: msg.hideOnBlur,
+        popupGen: nextPopupGen++,
+        instanceToken: makeInstanceToken(),
+        port: null,
+        pendingOutbound: [],
+        cleanupTransport: () => {},
         blurPollHandle,
         lastStateChangeAt: 0,
-      });
+      };
+      bindPopupTransport(entry, msg.popupId);
+      popups.set(msg.popupId, entry);
 
       post({
         kind: 'popup-attached',
         requestId: msg.requestId,
         popupId: msg.popupId,
+        popupGen: entry.popupGen,
+        instanceToken: entry.instanceToken,
       });
     } catch (e) {
       nativeWarn('attach-popup microtask threw', {
@@ -871,6 +1005,7 @@ export function startRelay(scope: ScopeApi, sec?: SecContext): () => void {
     }
     const entry = popups.get(msg.popupId);
     if (!entry) { releaseOwnership(msg.popupId); return; }  // destroy is idempotent — silent no-op is fine
+    entry.cleanupTransport();
     if (entry.blurPollHandle !== null) clearInterval(entry.blurPollHandle);
     try { entry.popup.Close?.(); } catch { /* */ }
     popups.delete(msg.popupId);
@@ -878,27 +1013,30 @@ export function startRelay(scope: ScopeApi, sec?: SecContext): () => void {
   }
 
   function handlePopupPost(msg: PopupPostMessageRequest): void {
-    // Best-effort fallback delivery for popups that prefer DOM message
-    // events over BroadcastChannel. The PRIMARY delivery path for
-    // `popup-postMessage` is BC: ui.ts broadcasts it on `sb_cmd`, popups
-    // that subscribe (booster-checkout's popup.html does) receive it directly.
-    // This relay handler additionally calls entry.win.postMessage — a
-    // DOM-message backup that helps a popup wired via legacy
-    // window.addEventListener('message', ...). Both paths are wasted on
-    // a BC-only popup but harmless.
-    //
-    // Intentionally NO `nativeWarn` on missing entry: BC delivery is the
-    // primary path and races with relay teardown / re-injection routinely
-    // produce a popup-postMessage that arrives while our `popups` map is
-    // empty. Logging on every such miss creates noise that doesn't
-    // correlate with a user-visible failure.
     if (ownershipConflict(msg.popupId)) return;
     const entry = popups.get(msg.popupId);
     if (!entry || entry.popup.BIsClosed?.()) return;
-    try {
-      entry.win.postMessage(msg.data, '*');
-    } catch {
-      // popup may have transient state
+    if (entry.port) {
+      try {
+        entry.port.postMessage({
+          kind: 'popup-postMessage',
+          popupId: msg.popupId,
+          popupGen: entry.popupGen,
+          data: msg.data,
+        });
+      } catch { /* port closed */ }
+      return;
+    }
+    if (entry.pendingOutbound.length < 64) {
+      entry.pendingOutbound.push(msg.data);
+    }
+    const targetOrigin = getExpectedPopupOrigin();
+    if (targetOrigin !== '*') {
+      try {
+        entry.win.postMessage(msg.data, targetOrigin);
+      } catch {
+        // popup may have transient state
+      }
     }
   }
 
@@ -962,6 +1100,7 @@ export function startRelay(scope: ScopeApi, sec?: SecContext): () => void {
     // carries the load-bearing four-step order and is shared by the
     // reuse-path failure branch in handleAttachPopup.
     for (const [id, entry] of popups) {
+      entry.cleanupTransport();
       destroyPopup(entry.popup, entry.win);
       popups.delete(id);
     }

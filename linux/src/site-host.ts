@@ -72,6 +72,8 @@ export function validateSiteCall(op: string, args: unknown): Record<string, unkn
 
 export interface SiteSessionRef {
   client: CdpClient;
+  docGeneration?: number;
+  isContextAlive?: (executionContextId: number) => boolean;
 }
 
 export interface SiteHostDeps {
@@ -107,16 +109,37 @@ export class SiteHost {
     session: SiteSessionRef,
     requestId: number,
     payload: { ok: boolean; result?: unknown; error?: string },
+    executionContextId?: number,
+    docGenAtStart?: number,
   ): Promise<void> {
     if (!session.client.isOpen()) return;
-    const expr = `window[${JSON.stringify(this.deps.secrets.launch.siteResolverName)}]?.(${JSON.stringify(requestId)}, ${JSON.stringify(payload)})`;
+    if (docGenAtStart !== undefined && session.docGeneration !== docGenAtStart) return;
+    if (executionContextId !== undefined && session.isContextAlive && !session.isContextAlive(executionContextId)) {
+      return;
+    }
+    const payloadJson = JSON.stringify(payload);
+    const expr = `window[${JSON.stringify(this.deps.secrets.launch.siteResolverName)}]?.(${JSON.stringify(requestId)}, JSON.parse(${JSON.stringify(payloadJson)}))`;
     try {
-      await session.client.evaluate(expr, { awaitPromise: false, returnByValue: false, timeoutMs: 3000 });
+      await session.client.evaluate(expr, {
+        awaitPromise: false,
+        returnByValue: false,
+        timeoutMs: 3000,
+        ...(executionContextId !== undefined ? { contextId: executionContextId } : {}),
+      });
     } catch { /* site tab closed */ }
   }
 
-  async handleRawEnvelope(session: SiteSessionRef, rawPayload: string): Promise<void> {
+  async handleRawEnvelope(
+    session: SiteSessionRef,
+    rawPayload: string,
+    executionContextId?: number,
+  ): Promise<void> {
     if (Buffer.byteLength(rawPayload, 'utf8') > 16 * 1024) return;
+    const docGenAtStart = session.docGeneration;
+    if (executionContextId !== undefined && session.isContextAlive && !session.isContextAlive(executionContextId)) {
+      return;
+    }
+
     let env: Record<string, unknown>;
     try {
       env = JSON.parse(rawPayload) as Record<string, unknown>;
@@ -129,7 +152,13 @@ export class SiteHost {
     if (requestId === undefined) return;
 
     if (!this.deps.secrets.verifySiteToken(env['token'])) {
-      await this.resolveSiteCall(session, requestId, { ok: false, error: 'unauthorized site bridge token' });
+      await this.resolveSiteCall(
+        session,
+        requestId,
+        { ok: false, error: 'unauthorized site bridge token' },
+        executionContextId,
+        docGenAtStart,
+      );
       return;
     }
 
@@ -138,11 +167,11 @@ export class SiteHost {
       const cleanArgs = validateSiteCall(op, env['args']);
       this.enforceRateLimit(op);
       const result = await this.dispatch(op, cleanArgs);
-      await this.resolveSiteCall(session, requestId, { ok: true, result });
+      await this.resolveSiteCall(session, requestId, { ok: true, result }, executionContextId, docGenAtStart);
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
       this.deps.logger.warn('site-host', `op '${op}' failed: ${message}`);
-      await this.resolveSiteCall(session, requestId, { ok: false, error: message });
+      await this.resolveSiteCall(session, requestId, { ok: false, error: message }, executionContextId, docGenAtStart);
     }
   }
 

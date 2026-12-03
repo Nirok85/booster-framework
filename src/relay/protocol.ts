@@ -48,6 +48,8 @@ export interface AttachPopupResponse {
   kind: 'popup-attached' | 'popup-attach-error';
   requestId: number;
   popupId: string;
+  popupGen?: number;
+  instanceToken?: string;
   error?: string;
 }
 
@@ -86,6 +88,8 @@ export interface PopupPostMessageRequest {
 export interface PopupMessageEvent {
   kind: 'popup-message';
   popupId: string;
+  popupGen?: number;
+  instanceToken?: string;
   data: unknown;
 }
 
@@ -95,6 +99,7 @@ export interface PopupMessageEvent {
 export interface PopupHideEvent {
   kind: 'popup-hide-event';
   popupId: string;
+  popupGen?: number;
 }
 
 // --- Navigate (one-shot RPC) ---
@@ -218,7 +223,7 @@ export interface ActivateProductKeyError   { kind: 'activate-product-key-error';
 // Relay broadcasts popup-show-event when a popup actually transitions to
 // visible (mirrors PopupHideEvent). Main shell uses this to keep local
 // visibility tracking and fire on('show') listeners.
-export interface PopupShowEvent { kind: 'popup-show-event'; popupId: string; }
+export interface PopupShowEvent { kind: 'popup-show-event'; popupId: string; popupGen?: number; }
 
 // ─────────── openWindow protocol ───────────
 
@@ -257,6 +262,7 @@ export interface OpenWindowResponse {
   kind: 'window-opened' | 'window-open-error';
   requestId: number;
   windowId: string;
+  windowGen?: number;
   effectiveWidth?: number;
   effectiveHeight?: number;
   error?: string;
@@ -273,10 +279,10 @@ export interface WindowPostMessageRequest { kind: 'window-postMessage'; windowId
 export interface WindowSetTitleRequest{ kind: 'window-set-title'; windowId: string; title: string; }
 
 // Relay → MainShell (events).
-export interface WindowShowEvent    { kind: 'window-show-event';  windowId: string; }
-export interface WindowHideEvent    { kind: 'window-hide-event';  windowId: string; }
-export interface WindowCloseEvent   { kind: 'window-close-event'; windowId: string; reason: 'caller'|'user'|'crash'|'teardown'; }
-export interface WindowMessageEvent { kind: 'window-message';     windowId: string; data: unknown; }
+export interface WindowShowEvent    { kind: 'window-show-event';  windowId: string; windowGen?: number; }
+export interface WindowHideEvent    { kind: 'window-hide-event';  windowId: string; windowGen?: number; }
+export interface WindowCloseEvent   { kind: 'window-close-event'; windowId: string; windowGen?: number; reason: 'caller'|'user'|'crash'|'teardown'; }
+export interface WindowMessageEvent { kind: 'window-message';     windowId: string; windowGen?: number; data: unknown; }
 
 // Wrapper-HTML → relay (user clicked X).
 export interface WindowUserCloseEvent { kind: 'window-user-close'; windowId: string; }

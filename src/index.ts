@@ -14,7 +14,13 @@ import { makeAppApi } from './api/app';
 import { maybeCaptureStoreCountry } from './steam-internals/capture-store-country';
 import { createPluginsApi } from './api/plugins';
 import { PluginRegistry } from './plugins/registry';
-import { drainPluginsOnReady, readPluginsManifest } from './plugins/bootstrap';
+import {
+  clearPluginOutcomes,
+  drainPluginsOnReady,
+  getPluginOutcomes,
+  readPluginsManifest,
+} from './plugins/bootstrap';
+import { runPluginCleanups } from './plugins/lifecycle';
 import { startRelay } from './relay/shared-context';
 import { nativeWarn } from './native-warn';
 import { reportUserBinding } from './report-user-binding';
@@ -229,8 +235,19 @@ declare global {
   window.__sb_internal = {
     rollbackAll: () => api.lifecycle.rollbackAll(),
     teardown: () => {},
-    get _pluginOutcomes() { return (api as unknown as { _pluginOutcomes?: unknown[] })._pluginOutcomes; },
+    get _pluginOutcomes() { return getPluginOutcomes(api) as unknown[] | undefined; },
   };
+
+  registry.push({
+    description: 'plugin-cleanups',
+    undo: () => {
+      const outcomes = getPluginOutcomes(api);
+      clearPluginOutcomes(api);
+      if (outcomes && outcomes.length > 0) {
+        void runPluginCleanups(outcomes);
+      }
+    },
+  });
 
   // Register the per-launch secret keys-activate fn. The injector emits
   // _sec.keysActivate so the native host.activateKey handler can invoke
@@ -322,6 +339,10 @@ declare global {
   // returns undefined and drainPluginsOnReady resolves with empty outcomes
   // after logging a diagnostic.
   void api.lifecycle.ready().then(async () => {
+    if (scope.signal.aborted) {
+      pluginsReadyResolve();
+      return;
+    }
     try {
       await drainPluginsOnReady({
         registry: pluginRegistry,
@@ -329,6 +350,7 @@ declare global {
         realSb: api,
         bridge,
         currentUrl: location.href,
+        signal: scope.signal,
       });
     } catch (e) {
       nativeWarn('drainPluginsOnReady threw', { error: String(e) });

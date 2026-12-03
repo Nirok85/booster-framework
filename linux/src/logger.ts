@@ -50,16 +50,27 @@ function sanitizeMetaValue(val: unknown, depth: number): unknown {
     return val.slice(0, 32).map((item) => sanitizeMetaValue(item, depth + 1));
   }
   if (typeof val === 'object') {
-    const out: Record<string, unknown> = {};
+    const out = Object.create(null) as Record<string, unknown>;
     let count = 0;
     for (const [k, v] of Object.entries(val as Record<string, unknown>)) {
       if (count >= 32) break;
       count += 1;
       const cleanKey = sanitizeLogText(k, 64, false);
+      if (cleanKey === '__proto__' || cleanKey === 'constructor' || cleanKey === 'prototype') continue;
       if (SENSITIVE_KEY_RE.test(cleanKey)) {
-        out[cleanKey] = '<redacted>';
+        Object.defineProperty(out, cleanKey, {
+          value: '<redacted>',
+          enumerable: true,
+          writable: true,
+          configurable: true,
+        });
       } else {
-        out[cleanKey] = sanitizeMetaValue(v, depth + 1);
+        Object.defineProperty(out, cleanKey, {
+          value: sanitizeMetaValue(v, depth + 1),
+          enumerable: true,
+          writable: true,
+          configurable: true,
+        });
       }
     }
     return out;

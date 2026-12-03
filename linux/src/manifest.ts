@@ -1,6 +1,6 @@
-import { createHash, verify as cryptoVerify } from 'node:crypto';
-import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
-import { dirname, join, resolve } from 'node:path';
+import { createHash, randomBytes, verify as cryptoVerify } from 'node:crypto';
+import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { basename, dirname, join, resolve } from 'node:path';
 import {
   SUPPORTED_API_VERSIONS,
 } from '../../src/api/api-types';
@@ -64,6 +64,154 @@ const SHA256_RE = /^[a-f0-9]{64}$/i;
 const MAX_MANIFEST_URL_LEN = 2048;
 const MAX_TABBED_HINTS = 32;
 const TABBED_HINT_SELECTOR_RE = /^[a-zA-Z0-9_.\-#\s>\[\]="':(),+~*-]{1,128}$/;
+export const MAX_MANIFEST_BYTES = 1 * 1024 * 1024;
+export const MAX_BUNDLE_BYTES = 4 * 1024 * 1024;
+export const MAX_MANIFEST_PLUGINS = 32;
+export const MAX_TOTAL_DOWNLOAD_BYTES = 16 * 1024 * 1024;
+const MAX_URL_PATTERNS_PER_PLUGIN = 32;
+const MAX_URL_PATTERN_LEN = 256;
+const MAX_TOPICS_PER_PLUGIN = 32;
+const MAX_HOSTS_PER_PLUGIN = 16;
+const MAX_DISABLED_MSG_LEN = 512;
+
+export function compareSemver(a: string, b: string): number {
+  const parse = (v: string) => {
+    const [core, pre] = v.split('-', 2);
+    const nums = (core ?? '').split('.').map((n) => Number.parseInt(n, 10) || 0);
+    return {
+      major: nums[0] ?? 0,
+      minor: nums[1] ?? 0,
+      patch: nums[2] ?? 0,
+      pre: pre ? pre.split('.') : [],
+    };
+  };
+  const pa = parse(a);
+  const pb = parse(b);
+  if (pa.major !== pb.major) return pa.major - pb.major;
+  if (pa.minor !== pb.minor) return pa.minor - pb.minor;
+  if (pa.patch !== pb.patch) return pa.patch - pb.patch;
+  if (pa.pre.length === 0 && pb.pre.length === 0) return 0;
+  if (pa.pre.length === 0) return 1;
+  if (pb.pre.length === 0) return -1;
+  const len = Math.max(pa.pre.length, pb.pre.length);
+  for (let i = 0; i < len; i++) {
+    const ia = pa.pre[i];
+    const ib = pb.pre[i];
+    if (ia === undefined) return -1;
+    if (ib === undefined) return 1;
+    const na = /^\d+$/.test(ia) ? Number(ia) : null;
+    const nb = /^\d+$/.test(ib) ? Number(ib) : null;
+    if (na !== null && nb !== null) {
+      if (na !== nb) return na - nb;
+    } else if (na !== null) {
+      return -1;
+    } else if (nb !== null) {
+      return 1;
+    } else if (ia !== ib) {
+      return ia < ib ? -1 : 1;
+    }
+  }
+  return 0;
+}
+
+function extractVersionFromFilename(filePath: string): string | null {
+  const base = basename(filePath, '.js');
+  const m = /-(\d+\.\d+\.\d+(?:-[a-z0-9.-]+)?)$/i.exec(base);
+  return m?.[1] ?? null;
+}
+
+function writeFileAtomicSync(filePath: string, content: string, mode: number = 0o600): void {
+  const dir = dirname(filePath);
+  if (!existsSync(dir)) mkdirSync(dir, { recursive: true, mode: 0o700 });
+  try {
+    if (lstatSync(filePath).isSymbolicLink()) {
+      throw new Error(`Refusing to overwrite symlink cache file: ${filePath}`);
+    }
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException)?.code !== 'ENOENT') throw err;
+  }
+  const tmp = `${filePath}.tmp.${process.pid}.${randomBytes(4).toString('hex')}`;
+  writeFileSync(tmp, content, { mode });
+  renameSync(tmp, filePath);
+}
+
+interface DownloadBudget {
+  used: number;
+  limit: number;
+}
+
+async function readResponseTextWithLimit(
+  res: Response,
+  maxBytes: number,
+  timeoutMs: number,
+  label: string,
+  budget?: DownloadBudget,
+): Promise<string> {
+  const cl = res.headers.get('content-length');
+  if (cl !== null) {
+    const n = Number(cl);
+    if (Number.isFinite(n)) {
+      if (n > maxBytes) {
+        await res.body?.cancel().catch(() => {});
+        throw new Error(`${label}: response Content-Length exceeds cap (${n} > ${maxBytes})`);
+      }
+      if (budget && budget.used + n > budget.limit) {
+        await res.body?.cancel().catch(() => {});
+        throw new Error(`${label}: exceeds total download budget (${budget.limit})`);
+      }
+    }
+  }
+  if (!res.body) {
+    const buf = Buffer.from(await res.arrayBuffer());
+    if (buf.byteLength > maxBytes) {
+      throw new Error(`${label}: response exceeds cap (${buf.byteLength} > ${maxBytes})`);
+    }
+    if (budget) {
+      if (budget.used + buf.byteLength > budget.limit) {
+        throw new Error(`${label}: exceeds total download budget (${budget.limit})`);
+      }
+      budget.used += buf.byteLength;
+    }
+    return buf.toString('utf8');
+  }
+
+  const reader = res.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  const deadline = Date.now() + timeoutMs;
+  try {
+    for (;;) {
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) {
+        throw new Error(`${label}: response read timeout after ${timeoutMs}ms`);
+      }
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const step = await Promise.race([
+        reader.read(),
+        new Promise<never>((_, reject) => {
+          timer = setTimeout(() => reject(new Error(`${label}: response read timeout after ${timeoutMs}ms`)), remaining);
+        }),
+      ]).finally(() => {
+        if (timer !== undefined) clearTimeout(timer);
+      });
+      if (step.done) break;
+      const chunk = step.value;
+      total += chunk.byteLength;
+      if (total > maxBytes) {
+        throw new Error(`${label}: response exceeds cap (> ${maxBytes} bytes)`);
+      }
+      if (budget && budget.used + total > budget.limit) {
+        throw new Error(`${label}: exceeds total download budget (${budget.limit} bytes)`);
+      }
+      chunks.push(chunk);
+    }
+    if (budget) budget.used += total;
+    return Buffer.concat(chunks, total).toString('utf8');
+  } catch (err) {
+    await reader.cancel().catch(() => {});
+    throw err;
+  }
+}
 
 export function isSafeTabbedHintSelector(sel: unknown): sel is string {
   if (typeof sel !== 'string') return false;
@@ -155,20 +303,40 @@ export function discoverDefaultPluginBundles(
     if (seenDirs.has(root)) continue;
     seenDirs.add(root);
 
-    for (const entry of readdirSync(root, { withFileTypes: true })) {
+    const dirEntries = readdirSync(root, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name));
+    const flatFiles: string[] = [];
+    for (const entry of dirEntries) {
       if (entry.isFile() && entry.name.endsWith('.js') && !entry.name.endsWith('.map')) {
-        found.push(join(root, entry.name));
+        flatFiles.push(join(root, entry.name));
       } else if (entry.isDirectory()) {
         const outDir = join(root, entry.name, 'out');
         if (!existsSync(outDir)) continue;
         const jsFiles = readdirSync(outDir)
           .filter((f) => f.endsWith('.js') && !f.endsWith('.map'))
-          .sort();
+          .sort((a, b) => {
+            const va = extractVersionFromFilename(a);
+            const vb = extractVersionFromFilename(b);
+            if (va && vb) {
+              const cmp = compareSemver(va, vb);
+              if (cmp !== 0) return cmp;
+            }
+            return a.localeCompare(b);
+          });
         if (jsFiles.length > 0) {
           found.push(join(outDir, jsFiles[jsFiles.length - 1]!));
         }
       }
     }
+    flatFiles.sort((a, b) => {
+      const va = extractVersionFromFilename(a);
+      const vb = extractVersionFromFilename(b);
+      if (va && vb) {
+        const cmp = compareSemver(va, vb);
+        if (cmp !== 0) return cmp;
+      }
+      return a.localeCompare(b);
+    });
+    found.push(...flatFiles);
     if (found.length > 0) break;
   }
   return found;
@@ -278,7 +446,13 @@ export function validateRemoteManifestV2(
   }
 
   validateTabbedShellHints(obj.tabbedShellHints);
+  if (obj.disabledMessage !== undefined) {
+    if (typeof obj.disabledMessage !== 'string' || obj.disabledMessage.length > MAX_DISABLED_MSG_LEN) {
+      throw new Error(`manifest schema: disabledMessage exceeds ${MAX_DISABLED_MSG_LEN} chars`);
+    }
+  }
 
+  const seenIds = new Set<string>();
   const validateEntries = (arr: unknown, requiredList: boolean): RemoteManifestPluginEntry[] => {
     if (arr === undefined) return [];
     if (!Array.isArray(arr)) throw new Error('manifest plugins must be array');
@@ -290,11 +464,42 @@ export function validateRemoteManifestV2(
       const id = vr.meta.id;
       if (!PLUGIN_ID_REGEX.test(id)) throw new Error(`plugin entry: invalid id '${id}'`);
       if (!SEMVER_REGEX.test(vr.meta.version)) throw new Error(`plugin entry: invalid version '${vr.meta.version}'`);
+      if (seenIds.has(id)) {
+        throw new Error(`manifest schema: duplicate plugin id '${id}'`);
+      }
+      seenIds.add(id);
+      if (seenIds.size > MAX_MANIFEST_PLUGINS) {
+        throw new Error(`manifest schema: plugin count exceeds limit (${MAX_MANIFEST_PLUGINS})`);
+      }
+      if (vr.meta.urlPatterns.length > MAX_URL_PATTERNS_PER_PLUGIN) {
+        throw new Error(`plugin '${id}': urlPatterns exceeds limit (${MAX_URL_PATTERNS_PER_PLUGIN})`);
+      }
+      for (const pat of vr.meta.urlPatterns) {
+        if (pat.length > MAX_URL_PATTERN_LEN) {
+          throw new Error(`plugin '${id}': urlPattern exceeds ${MAX_URL_PATTERN_LEN} chars`);
+        }
+        try {
+          new RegExp(pat);
+        } catch {
+          throw new Error(`plugin '${id}': invalid urlPattern regex`);
+        }
+      }
+      if ((vr.meta.subscribeTopics?.length ?? 0) > MAX_TOPICS_PER_PLUGIN) {
+        throw new Error(`plugin '${id}': subscribeTopics exceeds limit (${MAX_TOPICS_PER_PLUGIN})`);
+      }
+      if ((vr.meta.allowedHosts?.length ?? 0) > MAX_HOSTS_PER_PLUGIN) {
+        throw new Error(`plugin '${id}': allowedHosts exceeds limit (${MAX_HOSTS_PER_PLUGIN})`);
+      }
       if (requiredList && !id.startsWith('booster-')) {
         throw new Error(`requiredPlugins[].id must start with 'booster-': ${id}`);
       }
       if (!requiredList && id.startsWith('booster-')) {
         throw new Error(`approvedPlugins[].id must NOT start with 'booster-': ${id}`);
+      }
+      if (entry.required !== undefined) {
+        if (typeof entry.required !== 'boolean' || entry.required !== requiredList) {
+          throw new Error(`plugin '${id}': 'required' mismatches list (${requiredList})`);
+        }
       }
       validateManifestHttpsUrl(entry.url, allowedHosts, `plugin entry '${id}'`);
       if (typeof entry.sha256 !== 'string' || !SHA256_RE.test(entry.sha256)) {
@@ -305,30 +510,41 @@ export function validateRemoteManifestV2(
     return out;
   };
 
-  validateEntries(obj.requiredPlugins, true);
-  validateEntries(obj.approvedPlugins, false);
-  return raw as RemoteManifestV2;
+  const requiredPlugins = validateEntries(obj.requiredPlugins, true);
+  const approvedPlugins = validateEntries(obj.approvedPlugins, false);
+  return {
+    ...(unsigned as Omit<RemoteManifestV2, 'requiredPlugins' | 'approvedPlugins'>),
+    signature: sigStr,
+    requiredPlugins,
+    approvedPlugins,
+  } as RemoteManifestV2;
 }
 
-async function fetchVerifiedBundle(url: string, expectedSha256: string, cacheFile: string): Promise<string> {
-  if (existsSync(cacheFile)) {
-    const cached = readFileSync(cacheFile, 'utf8');
-    if (sha256Hex(cached) === expectedSha256.toLowerCase()) {
-      return cached;
+async function fetchVerifiedBundle(
+  url: string,
+  expectedSha256: string,
+  cacheFile: string,
+  budget?: DownloadBudget,
+): Promise<string> {
+  try {
+    if (existsSync(cacheFile) && !lstatSync(cacheFile).isSymbolicLink()) {
+      const cached = readFileSync(cacheFile, 'utf8');
+      if (Buffer.byteLength(cached, 'utf8') <= MAX_BUNDLE_BYTES && sha256Hex(cached) === expectedSha256.toLowerCase()) {
+        return cached;
+      }
     }
-  }
+  } catch { /* re-fetch */ }
+
   const res = await fetch(url, { redirect: 'error', signal: AbortSignal.timeout(15000) });
   if (!res.ok) {
     throw new Error(`HTTP ${res.status} fetching ${url}`);
   }
-  const text = await res.text();
+  const text = await readResponseTextWithLimit(res, MAX_BUNDLE_BYTES, 15000, url, budget);
   const actual = sha256Hex(text);
   if (actual !== expectedSha256.toLowerCase()) {
     throw new Error(`sha256 mismatch for ${url}: expected ${expectedSha256}, got ${actual}`);
   }
-  const dir = dirname(cacheFile);
-  if (!existsSync(dir)) mkdirSync(dir, { recursive: true, mode: 0o700 });
-  writeFileSync(cacheFile, text, { mode: 0o600 });
+  writeFileAtomicSync(cacheFile, text, 0o600);
   return text;
 }
 
@@ -349,9 +565,18 @@ export async function resolveAllBundles(
     }
     const frontHost = new URL(cfg.frontOrigin).hostname;
     const allowedHosts = Array.from(new Set([...DEFAULT_MANIFEST_ALLOWED_HOSTS, frontHost]));
+    const budget: DownloadBudget = { used: 0, limit: MAX_TOTAL_DOWNLOAD_BYTES };
     const res = await fetch(cfg.manifestUrl, { redirect: 'error', signal: AbortSignal.timeout(15000) });
     if (!res.ok) throw new Error(`manifest fetch failed: HTTP ${res.status}`);
-    const manifest = validateRemoteManifestV2(await res.json(), cfg.manifestPubkey, { allowedHosts });
+    const manifestText = await readResponseTextWithLimit(
+      res,
+      MAX_MANIFEST_BYTES,
+      15000,
+      cfg.manifestUrl,
+      budget,
+    );
+    const parsedManifest = JSON.parse(manifestText) as unknown;
+    const manifest = validateRemoteManifestV2(parsedManifest, cfg.manifestPubkey, { allowedHosts });
     if (manifest.disabled) {
       logger.warn('manifest', 'manifest disabled — skipping injection', {
         message: manifest.disabledMessage?.slice(0, 512),
@@ -371,6 +596,7 @@ export async function resolveAllBundles(
       manifest.framework.url,
       manifest.framework.sha256,
       join(paths.cacheDir, `framework-${manifest.framework.sha256}.js`),
+      budget,
     );
     const pluginsById = new Map<string, ResolvedPlugin>();
     for (const entry of [...(manifest.requiredPlugins ?? []), ...(manifest.approvedPlugins ?? [])]) {
@@ -378,6 +604,7 @@ export async function resolveAllBundles(
         entry.url,
         entry.sha256,
         join(paths.cacheDir, `${entry.id}-${entry.sha256}.js`),
+        budget,
       );
       pluginsById.set(entry.id, {
         meta: entry,
@@ -410,6 +637,17 @@ export async function resolveAllBundles(
   for (const path of discoverDefaultPluginBundles(cfg, paths, execBaseDir)) {
     try {
       const p = loadLocalPluginBundle(path);
+      const prev = pluginsById.get(p.meta.id);
+      if (prev) {
+        const cmp = compareSemver(p.meta.version, prev.meta.version);
+        if (cmp > 0) {
+          logger.warn('manifest', `replacing older local plugin ${prev.meta.id}@${prev.meta.version} with ${p.meta.version}`);
+          pluginsById.set(p.meta.id, p);
+        } else if (cmp === 0 && p.sha256 !== prev.sha256) {
+          logger.warn('manifest', `duplicate plugin '${p.meta.id}@${p.meta.version}' with mismatched hash skipped: ${path}`);
+        }
+        continue;
+      }
       pluginsById.set(p.meta.id, p);
     } catch (err) {
       logger.warn('manifest', `skipping plugin bundle ${path}: ${String(err)}`);

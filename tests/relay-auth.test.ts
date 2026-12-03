@@ -173,7 +173,7 @@ describe('external-window relay carve-out (untrusted tabbed shell)', () => {
   beforeEach(() => { _internal_resetRelay(); });
   afterEach(() => { teardownExternalWindowRelay(); });
 
-  test('native-title-request accepted UNTAGGED; trusted external-window-open requires tag', async () => {
+  test('controller-secret or relay-secret required for native-title-request; untagged rejected when relaySecret set', async () => {
     const { bc, emit } = makeFakeBc();
     const calls: any[] = [];
     const store = {
@@ -183,15 +183,26 @@ describe('external-window relay carve-out (untrusted tabbed shell)', () => {
       RemoveWebPageRequest() {},
     };
     const bridge = { call: async (op: string, args: any) => { calls.push({ op, args }); return {}; } };
-    setupExternalWindowRelay({ bcChannel: bc, mwbmStore: store as any, bridge: bridge as any, relaySecret: SEC });
+    setupExternalWindowRelay({
+      bcChannel: bc,
+      mwbmStore: store as any,
+      bridge: bridge as any,
+      relaySecret: SEC,
+      controllerSecret: 'ctrl_secret_123',
+    });
 
-    // Carve-out kind UNTAGGED → honored.
-    emit({ kind: 'external-window-native-title-request', title: 'T', geometry: { x: 0, y: 0, w: 10, h: 10 } });
+    // Untagged native-title-request → dropped (forger rejected).
+    emit({ kind: 'external-window-native-title-request', title: 'Spoofed', geometry: { x: 0, y: 0, w: 10, h: 10 } });
+    await flush();
+    expect(calls).toHaveLength(0);
+
+    // Authenticated tabbed-shell controller token → honored.
+    emit({ kind: 'external-window-native-title-request', title: 'T', geometry: { x: 0, y: 0, w: 10, h: 10 }, __sbewtok: 'ctrl_secret_123' });
     await flush();
     expect(calls.find((c) => c.op === 'setNativeWindowTitle')).toBeTruthy();
 
-    // Trusted kind UNTAGGED → dropped (no store add).
-    emit({ kind: 'external-window-open', requestId: 9, id: 'P', url: 'https://x/', title: 'T' });
+    // Trusted kind UNTAGGED (even with controllerSecret!) → dropped (no store add).
+    emit({ kind: 'external-window-open', requestId: 9, id: 'P', url: 'https://x/', title: 'T', __sbewtok: 'ctrl_secret_123' });
     await flush();
     expect(store.m_rgWebPageRequests).toHaveLength(0);
 
@@ -283,11 +294,10 @@ describe('ui.ts inbound authentication + popup-message carve-out', () => {
     forger.close(); sink.close(); ch.close();
   });
 
-  test('untagged popup-message is delivered (plugin popup HTML carve-out)', async () => {
+  test('untagged popup-message is DROPPED; only tagged generation-matched popup-message delivers', async () => {
     const reg = createRegistry();
     const ui = makeUiApi(reg, fakeBridge, SEC);
 
-    // Capture the attach-popup requestId from the wire.
     const sink = new BroadcastChannel(RELAY_CHANNEL);
     const posted: Array<Record<string, unknown>> = [];
     sink.addEventListener('message', (e: MessageEvent) => posted.push(e.data as Record<string, unknown>));
@@ -296,19 +306,79 @@ describe('ui.ts inbound authentication + popup-message carve-out', () => {
     const p = ui.attachPopup({ id: 'pluginA__y', html: '<p/>', width: 100, height: 100 });
     await flush();
     const reqId = posted.find((m) => m.kind === 'attach-popup')!['requestId'] as number;
-    ch.post({ kind: 'popup-attached', requestId: reqId, popupId: 'pluginA__y' });
+    ch.post({ kind: 'popup-attached', requestId: reqId, popupId: 'pluginA__y', popupGen: 7, instanceToken: 'tok-7' });
     const handle = await p;
 
     const got: unknown[] = [];
     handle.on('message', (d) => got.push(d));
 
-    // popup HTML posts popup-message WITHOUT the secret (it has none) → must deliver.
-    const popup = new BroadcastChannel(RELAY_CHANNEL);
-    popup.postMessage({ kind: 'popup-message', popupId: 'pluginA__y', data: { hello: 1 } });
+    // Untagged broadcast forgery must be dropped.
+    const forger = new BroadcastChannel(RELAY_CHANNEL);
+    forger.postMessage({ kind: 'popup-message', popupId: 'pluginA__y', data: { forged: true } });
+    await flush();
+    expect(got).toEqual([]);
+
+    // Stale generation / wrong token must be dropped even when tagged.
+    ch.post({ kind: 'popup-message', popupId: 'pluginA__y', popupGen: 6, instanceToken: 'tok-7', data: { stale: true } });
+    ch.post({ kind: 'popup-message', popupId: 'pluginA__y', popupGen: 7, instanceToken: 'wrong', data: { badTok: true } });
+    await flush();
+    expect(got).toEqual([]);
+
+    // Properly tagged & generation/token-matched relay message is delivered.
+    ch.post({ kind: 'popup-message', popupId: 'pluginA__y', popupGen: 7, instanceToken: 'tok-7', data: { hello: 1 } });
     await flush();
     expect(got).toEqual([{ hello: 1 }]);
 
-    sink.close(); ch.close(); popup.close();
+    sink.close(); ch.close(); forger.close();
+  });
+
+  test('relay binds popup to addressed MessageChannel port and forwards tagged with popupGen', async () => {
+    installPopupManagerMock(win);
+    const { startRelay } = await import('../src/relay/shared-context');
+    let capturedListener: ((ev: MessageEvent) => void) | null = null;
+    const postedToWin: Array<{ data: unknown; origin: string; ports?: MessagePort[] }> = [];
+    const mapEntry = (win as unknown as { g_PopupManager: { m_mapPopups: Map<string, any> } }).g_PopupManager.m_mapPopups.get('contextmenu_1_uid0');
+    const origCtor = mapEntry.constructor;
+    mapEntry.constructor = class {
+      m_popup: any;
+      constructor(public name: string, public params: Record<string, unknown>) {}
+      Show() {
+        const inst = new origCtor(this.name, this.params);
+        inst.Show();
+        const fw = inst.m_popup;
+        fw.addEventListener = (t: string, cb: any) => { if (t === 'message') capturedListener = cb; };
+        fw.removeEventListener = () => { capturedListener = null; };
+        fw.postMessage = (data: unknown, origin: string, transfer?: MessagePort[]) => {
+          postedToWin.push({ data, origin, ports: transfer });
+        };
+        this.m_popup = fw;
+      }
+      BIsClosed() { return false; }
+      BIsVisible() { return false; }
+      Close() {}
+    };
+
+    const stopLocal = startRelay(createScope(), { relaySecret: SEC });
+    try {
+      const reg = createRegistry();
+      const ui = makeUiApi(reg, fakeBridge, SEC);
+      const handle = await ui.attachPopup({ id: 'pluginA__mc', html: '<p/>', width: 100, height: 100 });
+      const got: unknown[] = [];
+      handle.on('message', (d) => got.push(d));
+
+      expect(capturedListener).toBeTruthy();
+      capturedListener!({ data: { kind: 'sb-popup-hello', popupId: 'pluginA__mc' }, source: undefined, origin: '' } as unknown as MessageEvent);
+      await flush();
+
+      const handshake = postedToWin.find((m) => (m.data as { kind?: string })?.kind === 'sb-popup-bridge');
+      expect(handshake).toBeTruthy();
+      const port2 = handshake!.ports![0]!;
+      port2.postMessage({ kind: 'popup-message', popupId: 'pluginA__mc', data: { ok: 42 } });
+      await flush();
+      expect(got).toEqual([{ ok: 42 }]);
+    } finally {
+      stopLocal();
+    }
   });
 
   test('untagged popup-message with matching requestId does NOT evict in-flight attachPopup pending entry', async () => {
