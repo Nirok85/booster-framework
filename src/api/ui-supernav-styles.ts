@@ -21,7 +21,7 @@ const CSS = `
      active-tab underline), so a row-centered pill reads ~3px LOW next to it.
      Value tuned against the real client at devicePixelRatio 1.25. */
   position:relative; top:-3px;
-  font:700 12px/16px "Motiva Sans", Arial, Helvetica, sans-serif;
+  font:700 12px/16px "Motiva Sans", Arial, "Liberation Sans", "DejaVu Sans", Helvetica, sans-serif;
   text-transform:uppercase; letter-spacing:0;
   transition:background-color .12s ease, color .12s ease, opacity .12s ease;
 }

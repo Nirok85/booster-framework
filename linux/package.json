@@ -1,0 +1,19 @@
+{
+  "name": "@steambalance/steambooster-linux",
+  "version": "1.0.4",
+  "private": true,
+  "description": "Native Linux CDP injector and host runtime for SteamBooster.",
+  "license": "MIT",
+  "type": "module",
+  "scripts": {
+    "start": "bun run src/index.ts",
+    "doctor": "bun run src/index.ts --doctor",
+    "typecheck": "bunx tsc -p tsconfig.json --noEmit",
+    "test": "bun test tests/",
+    "build": "bun build src/index.ts --outfile out/steambooster-linux.js --target bun",
+    "build:bin": "bun build --compile src/index.ts --outfile out/steambooster-linux"
+  },
+  "engines": {
+    "bun": ">=1.3.0"
+  }
+}

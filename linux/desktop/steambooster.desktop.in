@@ -1,0 +1,25 @@
+[Desktop Entry]
+Version=1.0
+Type=Application
+Name=SteamBooster
+GenericName=Steam Client Companion
+Comment=SteamBooster Linux CDP injector & SteamBalance companion
+Exec=@EXEC_CMD@
+Icon=@ICON_PATH@
+Terminal=@TERMINAL@
+Categories=Game;Utility;
+Keywords=Steam;SteamBalance;SteamBooster;
+StartupNotify=true
+Actions=Doctor;EnableCef;DisableCef;
+
+[Desktop Action Doctor]
+Name=Run Diagnostics (--doctor)
+Exec=@CLI_BIN@ --doctor
+
+[Desktop Action EnableCef]
+Name=Enable Steam CEF Debug Trigger
+Exec=@CLI_BIN@ --enable-cef-file
+
+[Desktop Action DisableCef]
+Name=Disable Steam CEF Debug Trigger
+Exec=@CLI_BIN@ --disable-cef-file

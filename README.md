@@ -155,6 +155,7 @@ booster-framework/
 │   └── native-warn.ts    # Production-only warning helpers
 ├── docs/                 # Документация для плагин-авторов (RU)
 ├── examples/             # Минимальные working snippets для docs
+├── linux/                # Нативный Linux CDP-инжектор, хост, трей GUI и установщик
 ├── tests/                # bun test suites (api, relay, plugins, …)
 ├── strings/              # ru.json — framework + general namespaces
 ├── build.ts              # bun build → out/booster-framework.js (IIFE, инжектится
@@ -207,6 +208,19 @@ relay-bootstrap'ом, и не должны импортироваться пла
 - `booster-plugin-template` — стартер для внешних авторов:
   https://github.com/STEAMBALANCE/booster-plugin-template
 
-Нативный инжектор (`steambooster.exe`), который загружает этот рантайм в
-Steam, — отдельная внутренняя зависимость и в публичный набор репозиториев
-не входит.
+Нативный инжектор на Windows (`steambooster.exe`) является отдельной закрытой
+зависимостью и в публичный набор репозиториев не входит.
+
+### Linux-порт (`linux/`)
+
+В данном форке добавлен открытый нативный Linux-хост и CDP-инжектор в каталоге
+[`./linux/`](./linux/README.md):
+
+```bash
+cd linux
+./install.sh
+# или запуск напрямую из исходников:
+bun run start -- --launch --restart-steam
+```
+
+Подробнее см. [`linux/README.md`](./linux/README.md).

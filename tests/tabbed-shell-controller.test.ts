@@ -12,9 +12,20 @@ import { join } from 'node:path';
 // relative paths below. They auto-skip when those resources are not present
 // so this repo can be developed/CI-tested standalone. To run them locally,
 // make the native injector's resources available at the paths below.
-const CONTROLLER_PATH = join(__dirname, '../../injector/resources/tabbed_shell_controller.js.in');
-const CSS_PATH = join(__dirname, '../../injector/resources/tabbed_shell_chrome_hide.css');
-const STRINGS_JSON_PATH = join(__dirname, '../../strings/ru.json');
+const INJECTOR_CONTROLLER_PATH = join(__dirname, '../../injector/resources/tabbed_shell_controller.js.in');
+const INJECTOR_CSS_PATH = join(__dirname, '../../injector/resources/tabbed_shell_chrome_hide.css');
+const INJECTOR_STRINGS_JSON_PATH = join(__dirname, '../../strings/ru.json');
+
+const LINUX_CONTROLLER_PATH = join(__dirname, '../linux/resources/tabbed_shell_controller.js.in');
+const LINUX_CSS_PATH = join(__dirname, '../linux/resources/tabbed_shell_chrome_hide.css');
+const LINUX_STRINGS_JSON_PATH = join(__dirname, '../linux/strings/ru.json');
+
+const USE_INJECTOR_RESOURCES =
+  existsSync(INJECTOR_CONTROLLER_PATH) && existsSync(INJECTOR_CSS_PATH) && existsSync(INJECTOR_STRINGS_JSON_PATH);
+
+const CONTROLLER_PATH = USE_INJECTOR_RESOURCES ? INJECTOR_CONTROLLER_PATH : LINUX_CONTROLLER_PATH;
+const CSS_PATH = USE_INJECTOR_RESOURCES ? INJECTOR_CSS_PATH : LINUX_CSS_PATH;
+const STRINGS_JSON_PATH = USE_INJECTOR_RESOURCES ? INJECTOR_STRINGS_JSON_PATH : LINUX_STRINGS_JSON_PATH;
 
 const SIBLING_RESOURCES_PRESENT =
   existsSync(CONTROLLER_PATH) && existsSync(CSS_PATH) && existsSync(STRINGS_JSON_PATH);
@@ -39,6 +50,7 @@ function loadController(): string {
     throw new Error('strings.injector.tabbed_shell.default_title missing in strings/ru.json');
   }
   return src
+    .replace('__SB_EW_CSS_LITERAL__', JSON.stringify(css))
     .replace('__CSS_RULES_PLACEHOLDER__', css)
     .replace(/@SB_INJECTOR_TABBED_SHELL_DEFAULT_TITLE@/g, defaultTitle);
 }

@@ -1,0 +1,140 @@
+(() => {
+  const CSS_TEMPLATE = __SB_EW_CSS_LITERAL__;
+  const DEFAULT_TITLE = '@SB_INJECTOR_TABBED_SHELL_DEFAULT_TITLE@';
+  const STATE_BC = new BroadcastChannel('sb_cmd');
+
+  let lastSentTitle = null;
+  let lastWasSolo = false;
+  let lastHintsKey = null;
+  let titleObserver = null;
+  let reasserting = false;
+
+  function ensureChromeStyle() {
+    let el = document.getElementById('__sb_ew_chrome_css');
+    if (el) return el;
+    el = document.createElement('style');
+    el.id = '__sb_ew_chrome_css';
+    el.textContent = CSS_TEMPLATE;
+    (document.head || document.documentElement).appendChild(el);
+    return el;
+  }
+
+  function applyManifestHints(hints) {
+    const arr = Array.isArray(hints) ? hints.filter((h) => typeof h === 'string' && h.length > 0 && h.length < 200) : [];
+    const key = arr.join('\n');
+    if (key === lastHintsKey) return;
+    lastHintsKey = key;
+
+    const el = document.getElementById('__sb_ew_chrome_css') || ensureChromeStyle();
+    if (!el || typeof el.textContent !== 'string') return;
+    const rules = arr.map((sel) => `body.booster-ew-solo ${sel} { display: none !important; }`).join('\n');
+    const block = `/* HINT_START */${rules ? '\n' + rules + '\n' : ''}/* HINT_END */`;
+    if (el.textContent.includes('/* HINT_START */') && el.textContent.includes('/* HINT_END */')) {
+      el.textContent = el.textContent.replace(/\/\* HINT_START \*\/[\s\S]*?\/\* HINT_END \*\//, block);
+    } else {
+      el.textContent = `${el.textContent}\n${block}`;
+    }
+  }
+
+  function getCurrentGeometry() {
+    const dpr = (typeof window.devicePixelRatio === 'number' && window.devicePixelRatio > 0) ? window.devicePixelRatio : 1;
+    const x = Math.round((typeof window.screenX === 'number' ? window.screenX : 0) * dpr);
+    const y = Math.round((typeof window.screenY === 'number' ? window.screenY : 0) * dpr);
+    const w = Math.round((typeof window.outerWidth === 'number' ? window.outerWidth : 0) * dpr);
+    const h = Math.round((typeof window.outerHeight === 'number' ? window.outerHeight : 0) * dpr);
+    return { x, y, w, h };
+  }
+
+  function requestNativeTitle(title) {
+    lastSentTitle = title;
+    try {
+      STATE_BC.postMessage({
+        kind: 'external-window-native-title-request',
+        title,
+        geometry: getCurrentGeometry(),
+      });
+    } catch { /* channel closed */ }
+  }
+
+  function requestNativeTitleReset() {
+    requestNativeTitle(DEFAULT_TITLE);
+  }
+
+  function ensureTitleObserver() {
+    if (titleObserver) return;
+    const titleEl = document.querySelector('head title') || document.head;
+    if (!titleEl || typeof MutationObserver !== 'function') return;
+    titleObserver = new MutationObserver(() => {
+      if (reasserting) return;
+      if (!document.body || !document.body.classList || !document.body.classList.contains('booster-ew-solo')) return;
+      if (lastSentTitle === null) return;
+      reasserting = true;
+      try {
+        requestNativeTitle(lastSentTitle);
+      } finally {
+        reasserting = false;
+      }
+    });
+    titleObserver.observe(titleEl, { childList: true, characterData: true, subtree: true });
+  }
+
+  function applyState(state) {
+    if (!state || typeof state !== 'object') return;
+    const shellIds = Array.isArray(state.shellRequestIds) ? state.shellRequestIds : [];
+    const activeIsOurs = Boolean(state.activeIsOurs);
+    const isSolo = shellIds.length === 1 && activeIsOurs;
+    const isMultiActive = shellIds.length > 1 && activeIsOurs;
+
+    if (document.body && document.body.classList) {
+      if (isSolo) {
+        document.body.classList.add('booster-ew-solo');
+        document.body.classList.remove('booster-ew-active-tabshown');
+      } else if (isMultiActive) {
+        document.body.classList.add('booster-ew-active-tabshown');
+        document.body.classList.remove('booster-ew-solo');
+      } else {
+        document.body.classList.remove('booster-ew-solo', 'booster-ew-active-tabshown');
+      }
+    }
+
+    applyManifestHints(state.manifestHints);
+
+    if (isSolo) {
+      if (typeof state.activeTitle === 'string') {
+        requestNativeTitle(state.activeTitle);
+        ensureTitleObserver();
+      } else if (state.activeTitle === null) {
+        requestNativeTitleReset();
+      }
+    } else if (lastWasSolo) {
+      requestNativeTitleReset();
+    }
+
+    lastWasSolo = isSolo;
+  }
+
+  if (globalThis.__SB_EW_TEST__) {
+    globalThis.__SB_EW_API__ = {
+      applyState,
+      requestNativeTitle,
+      requestNativeTitleReset,
+      getCurrentGeometry,
+      applyManifestHints,
+      ensureTitleObserver,
+      _getLastSentTitle: () => lastSentTitle,
+      _getLastWasSolo: () => lastWasSolo,
+    };
+    return;
+  }
+
+  ensureChromeStyle();
+  ensureTitleObserver();
+  STATE_BC.addEventListener('message', (ev) => {
+    const m = ev && ev.data;
+    if (!m || m.kind !== 'external-window-state') return;
+    applyState(m);
+  });
+  try {
+    STATE_BC.postMessage({ kind: 'external-window-state-request' });
+  } catch { /* ignore */ }
+})();

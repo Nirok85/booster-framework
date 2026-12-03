@@ -39,7 +39,7 @@
 [data-booster-btn] > .booster-toolbar-inner {
   display: flex; align-items: center; justify-content: center;
   height: 100%; margin: 0 8px 0 0; padding: 0 12px; border-radius: 2px;
-  font: 400 12px/1 "Motiva Sans", Arial, Helvetica, sans-serif;
+  font: 400 12px/1 "Motiva Sans", Arial, "Liberation Sans", "DejaVu Sans", Helvetica, sans-serif;
   color: rgb(139, 146, 154);
   background-color: rgba(103, 112, 123, .2);
   transition: background-color .12s ease, color .12s ease;
@@ -68,7 +68,7 @@
 [data-booster-btn][data-booster-variant="brand"] > .booster-toolbar-inner {
   background-color: #34a37b;
   color: #ffffff;
-  font: 700 11px/16px "Motiva Sans", Arial, Helvetica, sans-serif;
+  font: 700 11px/16px "Motiva Sans", Arial, "Liberation Sans", "DejaVu Sans", Helvetica, sans-serif;
   letter-spacing: 0.02em;
   text-transform: uppercase;
   padding: 0 8px;
@@ -122,7 +122,7 @@
     rgb(207, 209, 211) 0%, rgb(179, 184, 188) 100%);
   color: rgb(23, 24, 28);
   text-shadow: rgba(255, 255, 255, .3) 1px 1px 2px;
-  font: 400 13px/1.2 "Motiva Sans", Arial, Helvetica, sans-serif;
+  font: 400 13px/1.2 "Motiva Sans", Arial, "Liberation Sans", "DejaVu Sans", Helvetica, sans-serif;
   white-space: nowrap;
   box-shadow:
     rgba(0, 0, 0, .333) 1px 1px 8px,

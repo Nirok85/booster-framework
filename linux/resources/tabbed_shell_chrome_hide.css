@@ -1,0 +1,4 @@
+/* Hide TabbedPopupBrowser address bar / navigation chrome in solo payment mode. */
+body.booster-ew-solo .TabbedPopupBrowser > div:has(input.DialogInput) { display: none !important; }
+body.booster-ew-solo .TabbedPopupBrowser > div:first-child:has(button) { display: none !important; }
+/* HINT_START *//* HINT_END */

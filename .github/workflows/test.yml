@@ -31,3 +31,10 @@ jobs:
 
       - name: Build IIFE bundle
         run: bun run build
+
+      - name: Linux injector typecheck & tests
+        working-directory: linux
+        run: |
+          bun run typecheck
+          bun test tests/
+          bun run build

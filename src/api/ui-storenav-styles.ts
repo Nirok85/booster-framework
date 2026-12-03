@@ -15,7 +15,7 @@ const CSS = `
   box-sizing:border-box; display:inline-flex; align-items:center;
   align-self:center; gap:8px; height:32px; padding:0 8px; margin:0 8px 0 0;
   border:0; border-radius:6px; cursor:pointer; white-space:nowrap;
-  font:700 14px/16px "Motiva Sans", sans-serif; text-transform:uppercase;
+  font:700 14px/16px "Motiva Sans", "Liberation Sans", "DejaVu Sans", sans-serif; text-transform:uppercase;
   transition:background-color .12s ease, color .12s ease;
 }
 [data-booster-storenav-btn][data-booster-variant="brand"]{
