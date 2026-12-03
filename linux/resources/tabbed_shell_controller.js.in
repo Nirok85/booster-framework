@@ -19,8 +19,16 @@
     return el;
   }
 
+  const SAFE_HINT_SELECTOR_RE = /^[a-zA-Z0-9_.\-#\s>\[\]="':(),+~*-]{1,128}$/;
+
+  function isSafeHintSelector(sel) {
+    if (typeof sel !== 'string' || !SAFE_HINT_SELECTOR_RE.test(sel)) return false;
+    if (/[{};@]|\/\*|\*\/|expression\(|url\(/i.test(sel)) return false;
+    return true;
+  }
+
   function applyManifestHints(hints) {
-    const arr = Array.isArray(hints) ? hints.filter((h) => typeof h === 'string' && h.length > 0 && h.length < 200) : [];
+    const arr = Array.isArray(hints) ? hints.filter(isSafeHintSelector).slice(0, 32) : [];
     const key = arr.join('\n');
     if (key === lastHintsKey) return;
     lastHintsKey = key;

@@ -40,6 +40,8 @@ test('register rejects invalid plugin id', () => {
 test('register rejects missing required fields', () => {
   const api = createPluginsApi(registry, { ready: Promise.resolve() });
   expect(() => api.register({ ...sample, displayName: '' })).toThrow(/displayName/);
+  expect(() => api.register({ ...sample, displayName: 'x'.repeat(65) })).toThrow(/displayName/);
   expect(() => api.register({ ...sample, contextKinds: [] })).toThrow(/contextKinds/);
+  expect(() => api.register({ ...sample, capabilities: ['not-a-cap' as never] })).toThrow(/unknown capability/);
   expect(() => api.register({ ...sample, init: 'not-fn' as never })).toThrow(/init/);
 });

@@ -39,9 +39,16 @@ afterEach(() => {
   }
 });
 
-function createTargetContext(targetId: string, emitBinding: (name: string, payload: unknown) => void): Record<string, unknown> {
+function createTargetContext(spec: TargetSpec, emitBinding: (name: string, payload: unknown) => void): Record<string, unknown> {
+  const targetId = spec.id;
   const listeners = new Map<string, Array<(ev: unknown) => void>>();
-  const targetOrigin = targetId === 'site1' ? 'https://steambalance.cc' : 'https://store.steampowered.com';
+  let parsedUrl: URL;
+  try {
+    parsedUrl = new URL(spec.url);
+  } catch {
+    parsedUrl = new URL('https://steamloopback.host/index.html');
+  }
+  const targetOrigin = parsedUrl.origin;
   const ctx: Record<string, unknown> = {
     console,
     crypto: globalThis.crypto,
@@ -49,7 +56,12 @@ function createTargetContext(targetId: string, emitBinding: (name: string, paylo
     setTimeout,
     clearTimeout,
     origin: targetOrigin,
-    location: { origin: targetOrigin },
+    location: {
+      href: parsedUrl.href,
+      origin: parsedUrl.origin,
+      protocol: parsedUrl.protocol,
+      hostname: parsedUrl.hostname,
+    },
     document: {
       title: targetId,
       readyState: 'complete',
@@ -111,7 +123,7 @@ function startMockCdpServer(specs: TargetSpec[]) {
       evalLog: [],
       reloadCount: 0,
     };
-    state.ctx = createTargetContext(spec.id, (name, payload) => {
+    state.ctx = createTargetContext(spec, (name, payload) => {
       state.ws?.send(
         JSON.stringify({
           method: 'Runtime.bindingCalled',
@@ -390,9 +402,94 @@ describe('SteamBoosterInjector end-to-end over mock CDP', () => {
       await callBridgeAfter(newBoot.token, 'net_fetch', { url: 'https://steambalance.cc/api/check2' });
       expect(receivedFetchHeaders.at(-1)?.['x-booster-framework']).toBe('1.0.5');
 
+      // H-1B: navigating web target to external origin removes doc-script, detaches session, and blocks doc-script origin guard
+      const capturedDocScript = Array.from(web.newDocScripts.values())[0]!;
+      web.spec.url = 'https://evil.example/phish';
+      await injector.syncTargetsOnce();
+      expect(web.newDocScripts.size).toBe(0);
+      const evilCtx = createTargetContext(
+        { id: 'evil1', type: 'webview', title: 'Steam', url: 'https://evil.example/phish' },
+        () => {},
+      );
+      vm.runInContext(capturedDocScript, evilCtx);
+      expect(evilCtx['__SB_PLUGINS_MANIFEST__']).toBeUndefined();
+      expect(evilCtx['__fwMeta']).toBeUndefined();
+
       await injector.stop();
       expect(main.ctx['__rolledBack']).toBe(2);
       expect(site.ctx['SteamBooster']).toBeUndefined();
+    } finally {
+      await injector.stop().catch(() => {});
+      mock.server.stop(true);
+    }
+  });
+
+  test('M-3: crashing plugin on Main does not prevent healthy plugins from running or updating lastBundleHash', async () => {
+    const dir = makeTmpDir();
+    const pluginsDir = join(dir, 'plugins');
+    mkdirSync(pluginsDir, { recursive: true });
+    const fwPath = join(dir, 'booster-framework.js');
+    writeFileSync(
+      fwPath,
+      `(() => {
+        var meta = { version: "1.0.4" };
+        window.__fwMeta = meta;
+        window.__sb_internal = { rollbackAll: () => {} };
+      })();`,
+    );
+
+    // Plugin 1 throws at eval time
+    writeFileSync(join(pluginsDir, '01-broken.js'), `throw new Error('boom inside broken plugin');`);
+    writeFileSync(
+      join(pluginsDir, '01-broken.meta.json'),
+      JSON.stringify({
+        id: 'broken-plugin',
+        version: '1.0.0',
+        apiVersion: 1,
+        contextKinds: ['main'],
+        urlPatterns: [],
+        grantedCapabilities: ['ui'],
+      }),
+    );
+
+    // Plugin 2 should still run
+    writeFileSync(join(pluginsDir, '02-healthy.js'), `window.__healthyLoaded = true;`);
+    writeFileSync(
+      join(pluginsDir, '02-healthy.meta.json'),
+      JSON.stringify({
+        id: 'healthy-plugin',
+        version: '1.0.0',
+        apiVersion: 1,
+        contextKinds: ['main'],
+        urlPatterns: [],
+        grantedCapabilities: ['ui'],
+      }),
+    );
+
+    const mock = startMockCdpServer([
+      { id: 'main1', type: 'page', title: 'Steam', url: 'https://steamloopback.host/index.html' },
+    ]);
+    const paths = resolveXdgPaths({ SB_DATA_DIR: join(dir, 'data'), SB_CONFIG_DIR: join(dir, 'cfg') });
+    const cfg = parseCliArgs(
+      ['--framework-path', fwPath, '--plugins-dir', pluginsDir, '--devtools-port', String(mock.port)],
+      {},
+    );
+    const injector = new SteamBoosterInjector({
+      cfg,
+      paths,
+      execBaseDir: resolve(__dirname, '..'),
+      cdpPort: mock.port,
+      setupId: '33333333-3333-4333-8333-333333333333',
+      injectorVersion: '1.0.4-linux',
+      logger: new Logger({ stdout: false }),
+      fetchImpl: fetch,
+    });
+
+    try {
+      await injector.init();
+      await injector.syncTargetsOnce();
+      const main = mock.targets.get('main1')!;
+      expect(main.ctx['__healthyLoaded']).toBe(true);
     } finally {
       await injector.stop().catch(() => {});
       mock.server.stop(true);

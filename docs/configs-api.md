@@ -65,8 +65,7 @@ schema-валидацию на стороне плагина (zod / runtime-guar
 
 ## `write<T>(name, data)`
 
-Сериализует `data` через `JSON.stringify`, шифрует libsodium'ом
-secretbox, пишет атомарно (`WriteAllBytesAtomic`: tmp-файл + rename).
+Сериализует `data` через `JSON.stringify`, шифрует нативным хранилищем (на Windows — libsodium secretbox, на Linux — AES-256-GCM с AAD `${pluginId}/${name}`), пишет атомарно (`tmp`-файл + rename).
 
 ```ts
 await ctx.configs.write<Saved>('state', { counter });
@@ -77,12 +76,12 @@ await ctx.configs.write<Saved>('state', { counter });
 - `invalid plugin_id` — почти невозможно для нормального плагина
   (`pluginId` фиксируется через bridge closure).
 - `invalid config name` — name не подходит под regex (см. ниже).
+- `plugin_id not in current manifest` — плагин удалён из текущего манифеста.
 - `per-plugin quota exceeded (4 MB)` — суммарный размер plaintext в
   директории плагина + новый файл > 4 MB.
 - `mkdir`/`io` ошибки от файловой системы — диск полон, ACL,
-  read-only volume и т.п.
-- `encrypt failure` — крайне редко (libsodium не возвращает ошибки на
-  валидный input).
+  небезопасный `.master.key` (симлинк / неверный владелец или права) и т.п.
+- `encrypt failure` — крайне редко.
 
 Promise сам резолвится в `void` на успех — никаких `{ ok: true }` для
 caller'а.
@@ -129,17 +128,18 @@ C++ сторона дополнительно проверяет:
 
 ### Layout на диске
 
+- **Windows**: `%LOCALAPPDATA%\steambooster\configs\<plugin-id>\<name>.bin`
+- **Linux**: `~/.local/share/steambooster-linux/configs/<plugin-id>/<name>.bin` (резолвится через `SB_DATA_DIR` / `XDG_DATA_HOME`, права каталогов `0700`, файлов `0600`).
+
 ```
-%LOCALAPPDATA%\steambooster\configs\
-└── <plugin-id>\
+configs/
+├── .master.key          (Linux: случайный 32-байтовый ключ, 0600)
+└── <plugin-id>/
     ├── state.bin
     ├── auth_token.bin
     └── last-poll.bin
 ```
 
-- **Корень** — `%LOCALAPPDATA%\steambooster\` (Win32 `FOLDERID_LocalAppData`,
-  путь резолвит нативный инжектор). Создаётся при
-  первом запуске.
 - **Per-plugin dir** — `<configs_dir>/<plugin-id>/`. Создаётся лениво,
   на первый `write`.
 - **Расширение** — `.bin`. Это **зашифрованный** blob, не plain JSON.
@@ -147,20 +147,18 @@ C++ сторона дополнительно проверяет:
 
 ### Шифрование
 
-libsodium secretbox (`xchacha20-poly1305`) на статическом 32-байтовом
-ключе, вшитом в бинарник нативного инжектора. Ключ
-один и тот же в dev- и prod-сборках. Это **anti-snoop, а не
-anti-tamper**: цель — чтобы любопытный пользователь, открыв `auth.bin`,
-увидел шум, а не свой кэшированный JWT. От процесса с произвольным
-исполнением кода (он читает и ключ, и plaintext из памяти) шифрование
-не защищает. Decrypt падает (`read` → `null`) только при повреждении или
-подделке файла — MAC mismatch.
+- **Windows (`steambooster.exe`)**: libsodium secretbox (`xchacha20-poly1305`)
+  на встроенном 32-байтовом ключе.
+- **Linux (`steambooster-linux`)**: `AES-256-GCM` с 12-байтовым случайным IV,
+  16-байтовым auth-tag и AAD `${pluginId}/${name}` (не допускает подмены слота/плагина).
+  Ключ выводится через `SHA-256(salt || 32 случайных байта из configs/.master.key)`.
+  При инициализации проверяются `lstat` (не симлинк), права (`mode & 0o077 === 0`) и UID владельца.
+
+Обе реализации — **anti-snoop + проверка целостности файла**: защищают от случайного чтения/повреждения на диске, но не защищают от процесса с правами текущего пользователя. Decrypt возвращает `null` при повреждении или подмене тега/AAD.
 
 ### Atomic write
 
-`platform::WriteAllBytesAtomic` пишет в `<path>.tmp` + `MoveFileEx
-MOVEFILE_REPLACE_EXISTING`. Crash / power-loss посередине — старый
-файл цел, новый не появился. Без половинных записей.
+Пишется во временный `.tmp`-файл с последующей атомарной заменой (`MoveFileEx` на Windows / `renameSync` на POSIX). Crash посередине сохраняет предыдущую версию целой.
 
 ### Per-plugin quota
 

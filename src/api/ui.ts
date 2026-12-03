@@ -277,20 +277,18 @@ export function makeUiApi(registry: Registry, bridge: Bridge, relaySecret?: stri
       if (opts.icon) {
         const iconSpan = document.createElement('span');
         iconSpan.className = 'booster-toolbar-icon';
-        // SECURITY: opts.icon goes via innerHTML for the SVG branch.
-        // Trust boundary documented in api-types.ts HeaderButtonOptions.icon
-        // JSDoc — caller passes build-time constants only. Framework does
-        // NOT sanitise.
         // Case-insensitive per RFC 2397 / 2045 — `Data:Image/PNG;...`
         // is technically valid; without /i a typo would silently fall
-        // through to the innerHTML branch and render as plain text.
+        // through to SVG parsing. Non-data-image strings are parsed and
+        // filtered via sanitizeIconSvg() rather than raw innerHTML.
         if (/^data:image\//i.test(opts.icon)) {
           const img = document.createElement('img');
           img.src = opts.icon;
           img.alt = '';
           iconSpan.appendChild(img);
         } else {
-          iconSpan.innerHTML = opts.icon;
+          const cleanSvg = sanitizeIconSvg(opts.icon, document);
+          if (cleanSvg) iconSpan.appendChild(cleanSvg);
         }
         inner.appendChild(iconSpan);
       }

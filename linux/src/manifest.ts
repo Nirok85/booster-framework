@@ -54,7 +54,63 @@ export interface RemoteManifestPluginEntry extends PluginMeta {
   required?: boolean;
 }
 
+export const DEFAULT_MANIFEST_ALLOWED_HOSTS: readonly string[] = [
+  'steambalance.cc',
+  'cdn.steambalance.cc',
+  'releases.steambalance.cc',
+];
+
 const SHA256_RE = /^[a-f0-9]{64}$/i;
+const MAX_MANIFEST_URL_LEN = 2048;
+const MAX_TABBED_HINTS = 32;
+const TABBED_HINT_SELECTOR_RE = /^[a-zA-Z0-9_.\-#\s>\[\]="':(),+~*-]{1,128}$/;
+
+export function isSafeTabbedHintSelector(sel: unknown): sel is string {
+  if (typeof sel !== 'string') return false;
+  if (!TABBED_HINT_SELECTOR_RE.test(sel)) return false;
+  if (/[{};@]|\/\*|\*\/|expression\(|url\(/i.test(sel)) return false;
+  return true;
+}
+
+export function validateTabbedShellHints(raw: unknown): string[] {
+  if (raw === undefined) return [];
+  if (!Array.isArray(raw)) {
+    throw new Error('manifest schema: tabbedShellHints must be an array');
+  }
+  if (raw.length > MAX_TABBED_HINTS) {
+    throw new Error(`manifest schema: tabbedShellHints exceeds limit (${MAX_TABBED_HINTS})`);
+  }
+  const out: string[] = [];
+  for (const item of raw) {
+    if (!isSafeTabbedHintSelector(item)) {
+      throw new Error('manifest schema: invalid tabbedShellHints CSS selector');
+    }
+    out.push(item);
+  }
+  return out;
+}
+
+function validateManifestHttpsUrl(rawUrl: unknown, allowedHosts: ReadonlySet<string>, label: string): string {
+  if (typeof rawUrl !== 'string' || rawUrl.length === 0) {
+    throw new Error(`${label}: https url required`);
+  }
+  if (rawUrl.length > MAX_MANIFEST_URL_LEN) {
+    throw new Error(`${label}: url exceeds ${MAX_MANIFEST_URL_LEN} chars`);
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl);
+  } catch {
+    throw new Error(`${label}: invalid url`);
+  }
+  if (parsed.protocol !== 'https:' || parsed.username !== '' || parsed.password !== '') {
+    throw new Error(`${label}: https url without userinfo required`);
+  }
+  if (!allowedHosts.has(parsed.hostname.toLowerCase())) {
+    throw new Error(`${label}: host not in manifest allowlist (${parsed.hostname})`);
+  }
+  return parsed.toString();
+}
 
 export function sha256Hex(content: string | Buffer): string {
   return createHash('sha256').update(content).digest('hex');
@@ -66,8 +122,6 @@ export function resolveFrameworkPath(cfg: CliConfig, paths: LinuxPaths, execBase
     : [
         resolve(execBaseDir, '../out/booster-framework.js'),
         resolve(execBaseDir, '../../out/booster-framework.js'),
-        resolve(process.cwd(), 'out/booster-framework.js'),
-        resolve(process.cwd(), '../booster-framework/out/booster-framework.js'),
         join(paths.bundlesDir, 'booster-framework.js'),
       ];
 
@@ -90,8 +144,6 @@ export function discoverDefaultPluginBundles(
     : [
         resolve(execBaseDir, '../../booster-plugins/packages'),
         resolve(execBaseDir, '../../../booster-plugins/packages'),
-        resolve(process.cwd(), '../booster-plugins/packages'),
-        resolve(process.cwd(), 'booster-plugins/packages'),
         join(paths.bundlesDir, 'plugins'),
       ];
   const roots = rawRoots.filter((p): p is string => typeof p === 'string' && p.length > 0 && existsSync(p));
@@ -103,18 +155,15 @@ export function discoverDefaultPluginBundles(
     if (seenDirs.has(root)) continue;
     seenDirs.add(root);
 
-    // Check direct *.js files (installed bundles dir)
     for (const entry of readdirSync(root, { withFileTypes: true })) {
       if (entry.isFile() && entry.name.endsWith('.js') && !entry.name.endsWith('.map')) {
         found.push(join(root, entry.name));
       } else if (entry.isDirectory()) {
-        // Monorepo package layout: packages/<name>/out/*.js
         const outDir = join(root, entry.name, 'out');
         if (!existsSync(outDir)) continue;
         const jsFiles = readdirSync(outDir)
           .filter((f) => f.endsWith('.js') && !f.endsWith('.map'))
           .sort();
-        // Pick latest version file if multiple exist
         if (jsFiles.length > 0) {
           found.push(join(outDir, jsFiles[jsFiles.length - 1]!));
         }
@@ -173,8 +222,12 @@ export function loadUserDisabledPlugins(paths: LinuxPaths): string[] {
 
 export function validateRemoteManifestV2(
   raw: unknown,
-  pubkeyHexOrB64?: string,
+  pubkeyHexOrB64: string,
+  opts?: { allowedHosts?: readonly string[] },
 ): RemoteManifestV2 {
+  if (typeof pubkeyHexOrB64 !== 'string' || !pubkeyHexOrB64.trim()) {
+    throw new Error('manifest verification failed: Ed25519 --manifest-pubkey is required (fail-closed)');
+  }
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
     throw new Error('manifest schema: expected object');
   }
@@ -182,38 +235,49 @@ export function validateRemoteManifestV2(
   if (obj.schemaVersion !== 2) {
     throw new Error('manifest schema: schemaVersion must be 2');
   }
-  if (pubkeyHexOrB64) {
-    if (typeof obj.signature !== 'string' || !obj.signature) {
-      throw new Error('manifest signature missing');
-    }
-    const { signature: sigStr, ...unsigned } = obj;
-    const payload = Buffer.from(JSON.stringify(unsigned), 'utf8');
-    const sigBuf = /^[a-f0-9]+$/i.test(sigStr)
-      ? Buffer.from(sigStr, 'hex')
-      : Buffer.from(sigStr, 'base64');
-    if (sigBuf.length !== 64) {
-      throw new Error('manifest signature length != 64');
-    }
-    const pubRaw = /^[a-f0-9]+$/i.test(pubkeyHexOrB64)
-      ? Buffer.from(pubkeyHexOrB64, 'hex')
-      : Buffer.from(pubkeyHexOrB64, 'base64');
-    const spkiPrefix = Buffer.from('302a300506032b6570032100', 'hex');
-    const keyDer = pubRaw.length === 32 ? Buffer.concat([spkiPrefix, pubRaw]) : pubRaw;
-    const ok = cryptoVerify(null, payload, { key: keyDer, format: 'der', type: 'spki' }, sigBuf);
-    if (!ok) {
-      throw new Error('manifest signature verify failed');
-    }
+
+  if (typeof obj.signature !== 'string' || !obj.signature) {
+    throw new Error('manifest signature missing');
   }
+  const { signature: sigStr, ...unsigned } = obj;
+  const payload = Buffer.from(JSON.stringify(unsigned), 'utf8');
+  const sigBuf = /^[a-f0-9]+$/i.test(sigStr)
+    ? Buffer.from(sigStr, 'hex')
+    : Buffer.from(sigStr, 'base64');
+  if (sigBuf.length !== 64) {
+    throw new Error('manifest signature length != 64');
+  }
+  const pubRaw = /^[a-f0-9]+$/i.test(pubkeyHexOrB64.trim())
+    ? Buffer.from(pubkeyHexOrB64.trim(), 'hex')
+    : Buffer.from(pubkeyHexOrB64.trim(), 'base64');
+  const spkiPrefix = Buffer.from('302a300506032b6570032100', 'hex');
+  const keyDer = pubRaw.length === 32 ? Buffer.concat([spkiPrefix, pubRaw]) : pubRaw;
+  let sigOk = false;
+  try {
+    sigOk = cryptoVerify(null, payload, { key: keyDer, format: 'der', type: 'spki' }, sigBuf);
+  } catch {
+    sigOk = false;
+  }
+  if (!sigOk) {
+    throw new Error('manifest signature verify failed');
+  }
+
   if (!obj.framework || typeof obj.framework !== 'object') {
     throw new Error('manifest schema: framework block missing');
   }
   const fw = obj.framework as Record<string, unknown>;
-  if (typeof fw.url !== 'string' || !/^https:\/\//.test(fw.url)) {
-    throw new Error('manifest framework: https url required');
+  if (typeof fw.version !== 'string' || !SEMVER_REGEX.test(fw.version)) {
+    throw new Error('manifest framework: valid semver version required');
   }
+  const allowedHosts = new Set(
+    (opts?.allowedHosts ?? DEFAULT_MANIFEST_ALLOWED_HOSTS).map((h) => h.toLowerCase()),
+  );
+  validateManifestHttpsUrl(fw.url, allowedHosts, 'manifest framework');
   if (typeof fw.sha256 !== 'string' || !SHA256_RE.test(fw.sha256)) {
     throw new Error('manifest framework: invalid sha256 hex');
   }
+
+  validateTabbedShellHints(obj.tabbedShellHints);
 
   const validateEntries = (arr: unknown, requiredList: boolean): RemoteManifestPluginEntry[] => {
     if (arr === undefined) return [];
@@ -232,13 +296,11 @@ export function validateRemoteManifestV2(
       if (!requiredList && id.startsWith('booster-')) {
         throw new Error(`approvedPlugins[].id must NOT start with 'booster-': ${id}`);
       }
-      if (typeof entry.url !== 'string' || !/^https:\/\//.test(entry.url)) {
-        throw new Error(`plugin entry '${id}': https url required`);
-      }
+      validateManifestHttpsUrl(entry.url, allowedHosts, `plugin entry '${id}'`);
       if (typeof entry.sha256 !== 'string' || !SHA256_RE.test(entry.sha256)) {
         throw new Error(`plugin entry: invalid sha256 hex (${id})`);
       }
-      out.push({ ...vr.meta, url: entry.url, sha256: entry.sha256.toLowerCase(), required: requiredList });
+      out.push({ ...vr.meta, url: String(entry.url), sha256: entry.sha256.toLowerCase(), required: requiredList });
     }
     return out;
   };
@@ -255,7 +317,7 @@ async function fetchVerifiedBundle(url: string, expectedSha256: string, cacheFil
       return cached;
     }
   }
-  const res = await fetch(url, { signal: AbortSignal.timeout(15000) });
+  const res = await fetch(url, { redirect: 'error', signal: AbortSignal.timeout(15000) });
   if (!res.ok) {
     throw new Error(`HTTP ${res.status} fetching ${url}`);
   }
@@ -279,9 +341,17 @@ export async function resolveAllBundles(
   const userDisabledPlugins = loadUserDisabledPlugins(paths);
 
   if (cfg.manifestUrl) {
-    const res = await fetch(cfg.manifestUrl, { signal: AbortSignal.timeout(15000) });
+    if (!cfg.manifestPubkey) {
+      throw new Error('--manifest-url requires --manifest-pubkey (refusing unverified unsigned manifest)');
+    }
+    if (cfg.devPlugins.length > 0) {
+      throw new Error('--dev-plugin cannot be combined with remote signed --manifest-url');
+    }
+    const frontHost = new URL(cfg.frontOrigin).hostname;
+    const allowedHosts = Array.from(new Set([...DEFAULT_MANIFEST_ALLOWED_HOSTS, frontHost]));
+    const res = await fetch(cfg.manifestUrl, { redirect: 'error', signal: AbortSignal.timeout(15000) });
     if (!res.ok) throw new Error(`manifest fetch failed: HTTP ${res.status}`);
-    const manifest = validateRemoteManifestV2(await res.json(), cfg.manifestPubkey);
+    const manifest = validateRemoteManifestV2(await res.json(), cfg.manifestPubkey, { allowedHosts });
     if (manifest.disabled) {
       logger.warn('manifest', 'manifest disabled — skipping injection', {
         message: manifest.disabledMessage?.slice(0, 512),
@@ -317,19 +387,20 @@ export async function resolveAllBundles(
         sha256: entry.sha256,
       });
     }
-    for (const devPath of cfg.devPlugins) {
-      const p = loadLocalPluginBundle(devPath);
-      pluginsById.set(p.meta.id, p);
-    }
+    const validatedHints = validateTabbedShellHints(manifest.tabbedShellHints);
     return {
       frameworkPath: join(paths.cacheDir, `framework-${manifest.framework.sha256}.js`),
       frameworkCode: fwCode,
       frameworkSha256: manifest.framework.sha256,
       plugins: Array.from(pluginsById.values()),
-      tabbedShellHints: Array.isArray(manifest.tabbedShellHints) ? manifest.tabbedShellHints : [],
+      tabbedShellHints: validatedHints,
       userDisabledPlugins,
       disabled: false,
     };
+  }
+
+  if (process.env['SB_PRODUCTION'] === '1' && cfg.devPlugins.length > 0) {
+    throw new Error('--dev-plugin is disabled when SB_PRODUCTION=1');
   }
 
   const frameworkPath = resolveFrameworkPath(cfg, paths, execBaseDir);

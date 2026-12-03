@@ -97,13 +97,34 @@ describe('manifest & local bundles', () => {
     const sig = sign(null, Buffer.from(JSON.stringify(unsigned), 'utf8'), privateKey).toString('hex');
     const signed = { ...unsigned, signature: sig };
 
-    expect(validateRemoteManifestV2(signed, rawPub32Hex).schemaVersion).toBe(2);
+    expect(() => validateRemoteManifestV2(signed, '')).toThrow(/required/);
+    expect(validateRemoteManifestV2(signed, rawPub32Hex, { allowedHosts: ['cdn.example.test'] }).schemaVersion).toBe(2);
+
+    const badHost = {
+      ...unsigned,
+      framework: { ...unsigned.framework, url: 'https://evil.invalid/fw.js' },
+    };
+    const badHostSigned = {
+      ...badHost,
+      signature: sign(null, Buffer.from(JSON.stringify(badHost), 'utf8'), privateKey).toString('hex'),
+    };
+    expect(() => validateRemoteManifestV2(badHostSigned, rawPub32Hex)).toThrow(/allowlist/);
+
+    const badHints = {
+      ...unsigned,
+      tabbedShellHints: ['.ok', 'div { background: url(https://evil) }'],
+    };
+    const badHintsSigned = {
+      ...badHints,
+      signature: sign(null, Buffer.from(JSON.stringify(badHints), 'utf8'), privateKey).toString('hex'),
+    };
+    expect(() => validateRemoteManifestV2(badHintsSigned, rawPub32Hex, { allowedHosts: ['cdn.example.test'] })).toThrow(/tabbedShellHints/);
 
     const tampered = {
       ...signed,
       framework: { ...signed.framework, version: '9.9.9' },
     };
-    expect(() => validateRemoteManifestV2(tampered, rawPub32Hex)).toThrow(/signature verify failed/);
+    expect(() => validateRemoteManifestV2(tampered, rawPub32Hex, { allowedHosts: ['cdn.example.test'] })).toThrow(/signature verify failed/);
 
     const spoofedApproved = {
       ...unsigned,
@@ -116,7 +137,39 @@ describe('manifest & local bundles', () => {
         },
       ],
     };
-    expect(() => validateRemoteManifestV2(spoofedApproved)).toThrow(/must NOT start with 'booster-'/);
+    const spoofedSigned = {
+      ...spoofedApproved,
+      signature: sign(null, Buffer.from(JSON.stringify(spoofedApproved), 'utf8'), privateKey).toString('hex'),
+    };
+    expect(() => validateRemoteManifestV2(spoofedSigned, rawPub32Hex, { allowedHosts: ['cdn.example.test'] })).toThrow(/must NOT start with 'booster-'/);
+  });
+
+  test('resolveAllBundles fails closed when manifestUrl has no pubkey or devPlugins', async () => {
+    const dir = makeTmpDir();
+    const paths = resolveXdgPaths({ SB_DATA_DIR: join(dir, 'data'), SB_CONFIG_DIR: join(dir, 'cfg') });
+    await expect(
+      resolveAllBundles(
+        {
+          launch: false,
+          restartSteam: false,
+          noRestartSteam: false,
+          devPlugins: [],
+          frontOrigin: 'https://steambalance.cc',
+          manifestUrl: 'https://cdn.steambalance.cc/manifest.json',
+          manifestPollIntervalSec: 3600,
+          watch: false,
+          enableCefFile: false,
+          disableCefFile: false,
+          doctor: false,
+          once: false,
+          verbose: false,
+          help: false,
+        },
+        paths,
+        dir,
+        new Logger({ stdout: false }),
+      ),
+    ).rejects.toThrow(/--manifest-pubkey/);
   });
 
   test('resolveAllBundles discovers framework, monorepo plugins dir, devPlugins, and userDisabledPlugins', async () => {

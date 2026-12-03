@@ -1,5 +1,6 @@
 import {
   existsSync,
+  lstatSync,
   mkdirSync,
   readdirSync,
   readFileSync,
@@ -32,6 +33,11 @@ export class ConfigStore {
   ) {
     if (!existsSync(configsDir)) {
       mkdirSync(configsDir, { recursive: true, mode: 0o700 });
+    } else {
+      const dirStat = lstatSync(configsDir);
+      if (dirStat.isSymbolicLink() || !dirStat.isDirectory()) {
+        throw new Error(`Refusing insecure configsDir: ${configsDir}`);
+      }
     }
     this.key = this.loadOrCreateKey();
   }
@@ -39,12 +45,29 @@ export class ConfigStore {
   private loadOrCreateKey(): Buffer {
     const keyPath = join(this.configsDir, MASTER_KEY_FILENAME);
     let raw: Buffer | null = null;
+    let st: ReturnType<typeof lstatSync> | null = null;
     try {
-      if (existsSync(keyPath)) {
-        const buf = readFileSync(keyPath);
-        if (buf.length === 32) raw = buf;
+      st = lstatSync(keyPath);
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException)?.code !== 'ENOENT') throw err;
+    }
+    if (st) {
+      if (st.isSymbolicLink() || !st.isFile()) {
+        throw new Error(`Refusing non-regular or symlink master key: ${keyPath}`);
       }
-    } catch { /* regenerate if unreadable */ }
+      if ((st.mode & 0o077) !== 0) {
+        throw new Error(`Refusing overly permissive master key permissions (${(st.mode & 0o777).toString(8)}): ${keyPath}`);
+      }
+      if (typeof process.getuid === 'function' && st.uid !== process.getuid()) {
+        throw new Error(`Refusing master key owned by different UID (${st.uid}): ${keyPath}`);
+      }
+      const buf = readFileSync(keyPath);
+      if (buf.length === 32) {
+        raw = buf;
+      } else {
+        throw new Error(`Corrupt master key length (${buf.length} != 32): ${keyPath}`);
+      }
+    }
 
     if (!raw) {
       raw = randomBytes(32);

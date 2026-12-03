@@ -1,4 +1,4 @@
-import type { PluginsApi, PluginManifest } from './api-types';
+import { Capability, type PluginsApi, type PluginManifest } from './api-types';
 import type { PluginRegistry } from '../plugins/registry';
 import { nativeWarn } from '../native-warn';
 
@@ -44,6 +44,8 @@ export function createPluginsApi(
 }
 
 const PLUGIN_ID_RE = /^[a-z][a-z0-9]([a-z0-9-]{1,38}[a-z0-9])?$/;
+const VALID_CAPABILITIES = new Set<string>(Object.values(Capability));
+const DISPLAY_NAME_MAX_LEN = 64;
 
 function validateShape(opts: PluginManifest): void {
   if (typeof opts !== 'object' || opts === null) {
@@ -58,14 +60,19 @@ function validateShape(opts: PluginManifest): void {
   if (typeof opts.apiVersion !== 'number' || opts.apiVersion < 1) {
     throw new Error('register: apiVersion must be positive integer');
   }
-  if (typeof opts.displayName !== 'string' || opts.displayName.length === 0) {
-    throw new Error('register: displayName required');
+  if (typeof opts.displayName !== 'string' || opts.displayName.length === 0 || opts.displayName.length > DISPLAY_NAME_MAX_LEN) {
+    throw new Error(`register: displayName required (1..${DISPLAY_NAME_MAX_LEN} chars)`);
   }
   if (!Array.isArray(opts.contextKinds) || opts.contextKinds.length === 0) {
     throw new Error('register: contextKinds must be non-empty array');
   }
   if (!Array.isArray(opts.capabilities)) {
     throw new Error('register: capabilities must be array');
+  }
+  for (const cap of opts.capabilities) {
+    if (typeof cap !== 'string' || !VALID_CAPABILITIES.has(cap)) {
+      throw new Error(`register: unknown capability '${String(cap)}'`);
+    }
   }
   if (typeof opts.init !== 'function') {
     throw new Error('register: init must be function');

@@ -95,10 +95,28 @@ export function getOrCreateSetupId(setupIdFile: string): string {
 export function normalizeFrontOrigin(raw: string | undefined): string {
   const candidate = (raw ?? '').trim() || DEFAULT_FRONT_ORIGIN;
   const parsed = new URL(candidate);
-  if (parsed.protocol !== 'https:') {
-    throw new Error(`Invalid front origin (https required): ${candidate}`);
+  if (parsed.protocol !== 'https:' || parsed.username !== '' || parsed.password !== '') {
+    throw new Error(`Invalid front origin (https without userinfo required): ${candidate}`);
   }
   return parsed.origin;
+}
+
+export function normalizeManifestUrl(raw: string | undefined): string | undefined {
+  if (!raw || !raw.trim()) return undefined;
+  const candidate = raw.trim();
+  if (candidate.length > 2048) {
+    throw new Error('Invalid manifest URL: exceeds 2048 characters');
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(candidate);
+  } catch {
+    throw new Error(`Invalid manifest URL: ${candidate}`);
+  }
+  if (parsed.protocol !== 'https:' || parsed.username !== '' || parsed.password !== '') {
+    throw new Error(`Invalid manifest URL (https without userinfo required): ${candidate}`);
+  }
+  return parsed.toString();
 }
 
 export function parseCliArgs(
@@ -167,6 +185,10 @@ export function parseCliArgs(
     else throw new Error(`Unknown argument: ${arg}`);
   }
 
+  if (devPlugins.length > 0 && env['SB_PRODUCTION'] === '1') {
+    throw new Error('--dev-plugin is disabled when SB_PRODUCTION=1');
+  }
+
   return {
     launch,
     restartSteam,
@@ -176,7 +198,7 @@ export function parseCliArgs(
     frameworkPath,
     pluginsDir,
     frontOrigin: normalizeFrontOrigin(frontOriginRaw),
-    manifestUrl,
+    manifestUrl: normalizeManifestUrl(manifestUrl),
     manifestPubkey,
     manifestPollIntervalSec: manifestPollIntervalSec ?? (watch ? 5 : 3600),
     watch,

@@ -84,7 +84,24 @@ export interface SiteHostDeps {
 }
 
 export class SiteHost {
+  private readonly opTimestamps = new Map<string, number[]>();
+
   constructor(private readonly deps: SiteHostDeps) {}
+
+  private enforceRateLimit(op: string): void {
+    const now = Date.now();
+    const isSensitive = op === 'purchaseKey' || op === 'activateKey';
+    const windowMs = 10_000;
+    const maxCalls = isSensitive ? 5 : 30;
+    const key = isSensitive ? `sensitive:${op}` : 'general';
+    const recent = (this.opTimestamps.get(key) ?? []).filter((t) => now - t < windowMs);
+    if (recent.length >= maxCalls) {
+      this.opTimestamps.set(key, recent);
+      throw new Error(`rate_limited: too many ${op} calls`);
+    }
+    recent.push(now);
+    this.opTimestamps.set(key, recent);
+  }
 
   private async resolveSiteCall(
     session: SiteSessionRef,
@@ -111,7 +128,7 @@ export class SiteHost {
     const requestId = typeof env['requestId'] === 'number' ? env['requestId'] : undefined;
     if (requestId === undefined) return;
 
-    if (env['token'] !== this.deps.secrets.launch.siteToken) {
+    if (!this.deps.secrets.verifySiteToken(env['token'])) {
       await this.resolveSiteCall(session, requestId, { ok: false, error: 'unauthorized site bridge token' });
       return;
     }
@@ -119,6 +136,7 @@ export class SiteHost {
     const op = typeof env['op'] === 'string' ? env['op'] : '';
     try {
       const cleanArgs = validateSiteCall(op, env['args']);
+      this.enforceRateLimit(op);
       const result = await this.dispatch(op, cleanArgs);
       await this.resolveSiteCall(session, requestId, { ok: true, result });
     } catch (err) {
@@ -175,7 +193,7 @@ export class SiteHost {
         const fnName = this.deps.secrets.launch.rateAccountData;
         return await main.evaluate(
           `window[${JSON.stringify(fnName)}]()`,
-          { awaitPromise: true, returnByValue: true, timeoutMs: 40000 },
+          { awaitPromise: true, returnByValue: true, timeoutMs: 25000 },
         );
       }
 
@@ -185,7 +203,7 @@ export class SiteHost {
         const fnName = this.deps.secrets.launch.friendsData;
         return await main.evaluate(
           `window[${JSON.stringify(fnName)}]({ op: 'list' })`,
-          { awaitPromise: true, returnByValue: true, timeoutMs: 15000 },
+          { awaitPromise: true, returnByValue: true, timeoutMs: 12000 },
         );
       }
 
@@ -195,7 +213,7 @@ export class SiteHost {
         const fnName = this.deps.secrets.launch.friendsData;
         return await main.evaluate(
           `window[${JSON.stringify(fnName)}](${JSON.stringify({ op: 'friend', steamId: args['steamId'] })})`,
-          { awaitPromise: true, returnByValue: true, timeoutMs: 40000 },
+          { awaitPromise: true, returnByValue: true, timeoutMs: 25000 },
         );
       }
 
@@ -208,7 +226,7 @@ export class SiteHost {
         const callExpr = gameName !== undefined
           ? `window[${JSON.stringify(fnName)}](${JSON.stringify(itemId)}, ${JSON.stringify(gameName)})`
           : `window[${JSON.stringify(fnName)}](${JSON.stringify(itemId)})`;
-        return await main.evaluate(callExpr, { awaitPromise: true, returnByValue: true, timeoutMs: 35000 });
+        return await main.evaluate(callExpr, { awaitPromise: true, returnByValue: true, timeoutMs: 25000 });
       }
 
       case 'activateKey': {
@@ -217,7 +235,7 @@ export class SiteHost {
         const fnName = this.deps.secrets.launch.keysActivate;
         return await main.evaluate(
           `window[${JSON.stringify(fnName)}](${JSON.stringify(args['key'])})`,
-          { awaitPromise: true, returnByValue: true, timeoutMs: 40000 },
+          { awaitPromise: true, returnByValue: true, timeoutMs: 30000 },
         );
       }
 

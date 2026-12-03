@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from 'bun:test';
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { ConfigStore, MAX_CONFIG_READ_BYTES, PER_PLUGIN_QUOTA_BYTES } from '../src/crypto-store';
@@ -79,6 +79,19 @@ describe('ConfigStore encrypted AES-256-GCM storage', () => {
 
     store.deletePluginConfigs('booster-addfunds');
     expect(existsSync(join(dir, 'booster-addfunds'))).toBe(false);
+  });
+
+  test('refuses symlinked or world/group-readable master key (L-4)', () => {
+    const dir1 = makeTmpDir();
+    const target = join(dir1, 'decoy');
+    writeFileSync(target, 'a'.repeat(32));
+    symlinkSync(target, join(dir1, '.master.key'));
+    expect(() => new ConfigStore(dir1)).toThrow(/symlink/);
+
+    const dir2 = makeTmpDir();
+    new ConfigStore(dir2);
+    chmodSync(join(dir2, '.master.key'), 0o644);
+    expect(() => new ConfigStore(dir2)).toThrow(/permissive/);
   });
 });
 

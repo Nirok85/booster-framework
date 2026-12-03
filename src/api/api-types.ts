@@ -41,13 +41,12 @@ export interface HeaderButtonOptions {
    *
    *  Detection:
    *    - starts with 'data:image/' → wrapped in <img src="...">
-   *    - otherwise (e.g. '<svg ...>') → inserted as-is via innerHTML
+   *    - otherwise (e.g. '<svg ...>') → filtered via SVG-allowlist
+   *      (sanitizeIconSvg) and appended safely as SVG DOM nodes.
    *
-   *  @security This string is INSERTED VIA innerHTML. Pass build-time
-   *  constants only (e.g. base64-inlined PNG, bundled SVG string).
-   *  Never pass values derived from network/manifest/user input.
-   *  Framework does NOT sanitise (validation cost > benefit; trust
-   *  boundary is "framework trusts plugin code"). */
+   *  @security Pass build-time constants only (e.g. base64-inlined PNG
+   *  or flat bundled SVG icon). Script/foreign elements and inline event
+   *  handlers are stripped by sanitizeIconSvg(). */
   icon?: string;
 
   tooltip?: string;

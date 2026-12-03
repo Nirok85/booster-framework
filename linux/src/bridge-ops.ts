@@ -5,13 +5,15 @@ import type { ResolvedBundles } from './manifest';
 import type { SecretRegistry, TokenIdentity } from './secrets';
 import type { StoreCountryCache } from './store-country';
 import type { CdpClient } from './cdp-client';
-import type { CdpTargetInfo } from './targets';
+import { validateWebSocketDebuggerUrl, type CdpTargetInfo } from './targets';
 import { setNativeX11WindowTitle, type WindowGeometry } from './x11-title';
 
 export const MAX_BRIDGE_ENVELOPE_BYTES = 64 * 1024;
 export const MAX_BUS_PAYLOAD_BYTES = 16 * 1024;
 export const MAX_NET_RESPONSE_BYTES = 2 * 1024 * 1024;
 export const TOPIC_RE = /^[a-z][a-z0-9.\-]{0,63}$/;
+const NOTIFY_WINDOW_MS = 1000;
+const MAX_NOTIFY_PER_WINDOW = 60;
 
 const RESERVED_CALLER_HEADERS = new Set(['host', 'user-agent', 'connection', 'content-length']);
 
@@ -76,6 +78,8 @@ function callerAllowsHost(identity: TokenIdentity, hostname: string): boolean {
 }
 
 export class BridgeRouter {
+  private readonly notifyWindows = new Map<string, number[]>();
+
   constructor(private readonly deps: BridgeRouterDeps) {}
 
   private async resolveCall(session: SessionRef, requestId: number, payload: { ok: boolean; result?: unknown; error?: string }): Promise<void> {
@@ -131,21 +135,37 @@ export class BridgeRouter {
     }
   }
 
+  private allowNotify(scope: string): boolean {
+    const now = Date.now();
+    const cutoff = now - NOTIFY_WINDOW_MS;
+    const prev = this.notifyWindows.get(scope) ?? [];
+    const recent = prev.filter((t) => t >= cutoff);
+    if (recent.length >= MAX_NOTIFY_PER_WINDOW) {
+      this.notifyWindows.set(scope, recent);
+      return false;
+    }
+    recent.push(now);
+    this.notifyWindows.set(scope, recent);
+    return true;
+  }
+
   private handleNotify(
     op: string,
     identity: TokenIdentity | null,
-    declaredId: unknown,
+    _declaredId: unknown,
     args: Record<string, unknown>,
   ): void {
     if (op !== 'log') return;
-    const scope = identity
-      ? (identity.kind === 'framework' ? 'framework' : `plugin:${identity.plugin.meta.id}`)
-      : (typeof declaredId === 'string' ? `unauth:${declaredId}` : 'unauth');
+    // Drop unauthenticated notify frames to prevent log forging.
+    if (!identity) return;
+    const scope = identity.kind === 'framework' ? 'framework' : `plugin:${identity.plugin.meta.id}`;
+    if (!this.allowNotify(scope)) return;
     const levelRaw = typeof args['level'] === 'string' ? args['level'] : 'info';
     const level = (levelRaw === 'debug' || levelRaw === 'info' || levelRaw === 'warn' || levelRaw === 'error')
       ? levelRaw
       : 'info';
-    const msg = typeof args['msg'] === 'string' ? args['msg'] : '';
+    const rawMsg = typeof args['msg'] === 'string' ? args['msg'] : '';
+    const msg = rawMsg.length > 4096 ? `${rawMsg.slice(0, 4096)}…` : rawMsg;
     const meta = (args['meta'] && typeof args['meta'] === 'object' && !Array.isArray(args['meta']))
       ? (args['meta'] as Record<string, unknown>)
       : undefined;
@@ -166,12 +186,11 @@ export class BridgeRouter {
         if (identity.kind !== 'framework') {
           throw new Error('logUserData requires framework identity');
         }
-        const login = typeof args['login'] === 'string' && args['login'] ? args['login'] : '(none)';
         const country = typeof args['country'] === 'string' && args['country'] ? args['country'] : '(none)';
         const currency = typeof args['currency'] === 'string' && args['currency'] ? args['currency'] : '(none)';
         this.deps.logger.info(
           'booster-user',
-          `setupId=${this.deps.setupId} login=${login} region=${country} currency=${currency}`,
+          `setupId=${this.deps.setupId} region=${country} currency=${currency}`,
         );
         return { ok: true };
       }
@@ -182,6 +201,9 @@ export class BridgeRouter {
         }
         if (identity.kind !== 'plugin') {
           throw new Error('config_read requires plugin identity');
+        }
+        if (!this.deps.getBundles().plugins.some((p) => p.meta.id === identity.plugin.meta.id)) {
+          throw new Error('plugin_id not in current manifest');
         }
         const name = typeof args['name'] === 'string' ? args['name'] : '';
         const data = this.deps.configStore.read(identity.plugin.meta.id, name);
@@ -194,6 +216,9 @@ export class BridgeRouter {
         }
         if (identity.kind !== 'plugin') {
           throw new Error('config_write requires plugin identity');
+        }
+        if (!this.deps.getBundles().plugins.some((p) => p.meta.id === identity.plugin.meta.id)) {
+          throw new Error('plugin_id not in current manifest');
         }
         const name = typeof args['name'] === 'string' ? args['name'] : '';
         this.deps.configStore.write(identity.plugin.meta.id, name, args['data']);
@@ -336,10 +361,16 @@ export class BridgeRouter {
       signal: AbortSignal.timeout(timeoutMs),
     });
 
-    const buf = Buffer.from(await res.arrayBuffer());
-    if (buf.byteLength > MAX_NET_RESPONSE_BYTES) {
-      throw new Error(`net_fetch: response too large (${buf.byteLength} > ${MAX_NET_RESPONSE_BYTES})`);
+    const clHeader = res.headers.get('content-length');
+    if (clHeader !== null) {
+      const clNum = Number(clHeader);
+      if (Number.isFinite(clNum) && clNum > MAX_NET_RESPONSE_BYTES) {
+        await res.body?.cancel().catch(() => {});
+        throw new Error(`net_fetch: Content-Length too large (${clNum} > ${MAX_NET_RESPONSE_BYTES})`);
+      }
     }
+
+    const buf = await this.readResponseWithLimit(res, MAX_NET_RESPONSE_BYTES, timeoutMs);
     const respHeaders: Record<string, string> = {};
     res.headers.forEach((val, key) => {
       respHeaders[key.toLowerCase()] = val;
@@ -350,6 +381,54 @@ export class BridgeRouter {
       headers: respHeaders,
       body: buf.toString('utf8'),
     };
+  }
+
+  private async readResponseWithLimit(
+    res: Response,
+    limitBytes: number,
+    timeoutMs: number,
+  ): Promise<Buffer> {
+    if (!res.body) {
+      const buf = Buffer.from(await res.arrayBuffer());
+      if (buf.byteLength > limitBytes) {
+        throw new Error(`net_fetch: response too large (${buf.byteLength} > ${limitBytes})`);
+      }
+      return buf;
+    }
+
+    const reader = res.body.getReader();
+    const chunks: Uint8Array[] = [];
+    let total = 0;
+    const deadline = Date.now() + timeoutMs;
+
+    try {
+      for (;;) {
+        const remainingMs = deadline - Date.now();
+        if (remainingMs <= 0) {
+          throw new Error(`net_fetch: body read timed out after ${timeoutMs}ms`);
+        }
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        const step = await Promise.race([
+          reader.read(),
+          new Promise<never>((_, reject) => {
+            timer = setTimeout(() => reject(new Error(`net_fetch: body read timed out after ${timeoutMs}ms`)), remainingMs);
+          }),
+        ]).finally(() => {
+          if (timer !== undefined) clearTimeout(timer);
+        });
+        if (step.done) break;
+        const val = step.value;
+        total += val.byteLength;
+        if (total > limitBytes) {
+          throw new Error(`net_fetch: response too large (> ${limitBytes})`);
+        }
+        chunks.push(val);
+      }
+      return Buffer.concat(chunks, total);
+    } catch (err) {
+      await reader.cancel().catch(() => {});
+      throw err;
+    }
   }
 
   private async handleBusPublish(
@@ -439,6 +518,7 @@ export class BridgeRouter {
     }
 
     if (!chosen?.webSocketDebuggerUrl) return;
+    if (!validateWebSocketDebuggerUrl(chosen.webSocketDebuggerUrl, this.deps.getCdpPort())) return;
     const script = `(() => {
       const LOCKED_TITLE = ${JSON.stringify(title)};
       const apply = () => { if (document.title !== LOCKED_TITLE) document.title = LOCKED_TITLE; };

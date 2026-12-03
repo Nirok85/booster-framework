@@ -47,6 +47,16 @@ if [ "$UNINSTALL" -eq 1 ]; then
   rm -f "$APPLICATIONS_DIR/steambooster.desktop"
   rm -f "$ICON_DIR/steambooster.svg"
   rm -rf "$DATA_DIR/bundles" "$DATA_DIR/resources" "$DATA_DIR/strings"
+  for steam_dir in \
+    "${SB_STEAM_DIR:-}" \
+    "$HOME/.local/share/Steam" \
+    "$HOME/.steam/steam" \
+    "$HOME/.var/app/com.valvesoftware.Steam/.local/share/Steam"; do
+    if [ -n "$steam_dir" ] && [ -f "$steam_dir/.cef-enable-remote-debugging" ]; then
+      rm -f "$steam_dir/.cef-enable-remote-debugging"
+      echo "Removed $steam_dir/.cef-enable-remote-debugging"
+    fi
+  done
   echo "Uninstalled SteamBooster Linux binaries and desktop entry (user configs kept in $DATA_DIR/configs)."
   exit 0
 fi
@@ -59,9 +69,9 @@ fi
 
 echo "[1/4] Building booster-framework..."
 cd "$FW_DIR"
-bun install
+bun install --frozen-lockfile
 bun run scripts/gen-strings.ts
-bun run build
+bun run build:pkg
 
 echo "[2/4] Compiling steambooster-linux binary..."
 cd "$SCRIPT_DIR"
@@ -71,7 +81,7 @@ bun run build:bin
 if [ "$SKIP_PLUGINS" -eq 0 ] && [ -n "$PLUGINS_REPO" ]; then
   echo "[3/4] Building booster-plugins from $PLUGINS_REPO..."
   cd "$PLUGINS_REPO"
-  bun install
+  bun install --frozen-lockfile
   bun run gen-strings
   bun run build
 else

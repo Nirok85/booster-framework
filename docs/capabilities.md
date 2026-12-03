@@ -44,9 +44,9 @@ export const Capability = {
 Эти поля живут на `ctx.sb` ВСЕГДА:
 
 - `ctx.sb.version` — версия фреймворка (string).
-- `ctx.sb.state` — `'loading' | 'ready' | 'disabled'` по типу; в текущем
-  бандле значение зафиксировано как `'loading'` и не переключается, так что
-  на переходы состояний полагаться нельзя.
+- `ctx.sb.state` — `'loading' | 'ready' | 'disabled'`: инициализируется
+  как `'loading'` и переходит в `'ready'` после завершения bootstrap'а
+  (`lifecycle._markReady()`).
 - `ctx.sb.context` — `{ kind, url, onUrlChange }`.
 - `ctx.sb.lifecycle` — `ready()`, `rollbackAll()`.
 - `ctx.sb.scope` — alias для `ctx.scope` через framework's scope.

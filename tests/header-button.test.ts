@@ -149,6 +149,24 @@ test('addHeaderButton with icon (<svg ...>) renders inline SVG', async () => {
   expect(iconSpan?.querySelector('svg')).not.toBeNull();
 });
 
+test('addHeaderButton sanitises inline SVG icon (strips script and inline event handlers)', async () => {
+  const { bridge, registry } = setup();
+  const ui = makeUiApi(registry, bridge);
+  ui.addHeaderButton({
+    id: 'booster-test-svg-sanitize',
+    label: 'Safe',
+    icon: '<svg viewBox="0 0 8 8"><script>window.__xss=1</script><path d="M0 0" onclick="alert(1)"/></svg>',
+    onClick: () => {},
+  });
+  await new Promise((r) => setTimeout(r, 30));
+  const el = document.getElementById('booster-test-svg-sanitize');
+  const iconSpan = el?.querySelector('.booster-toolbar-icon');
+  expect(iconSpan?.querySelector('svg')).not.toBeNull();
+  expect(iconSpan?.querySelector('script')).toBeNull();
+  expect(iconSpan?.querySelector('path')?.getAttribute('onclick')).toBeNull();
+  expect((window as any).__xss).toBeUndefined();
+});
+
 // Regression test: handle.setLabel() must NOT wipe the icon sibling.
 // Without the labelSpan-targeted setLabel, this would silently break.
 test('setLabel preserves icon span sibling (regression coverage)', async () => {

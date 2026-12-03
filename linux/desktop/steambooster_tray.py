@@ -336,8 +336,25 @@ class SteamBoosterWindow(QMainWindow):
                 trigger.unlink()
                 self.append_log(f"[tray] Removed {trigger}")
             else:
-                trigger.write_text("", encoding="utf-8")
-                self.append_log(f"[tray] Created {trigger}")
+                reply = QMessageBox.question(
+                    self,
+                    "Enable Persistent CEF Debugging?",
+                    "Creating .cef-enable-remote-debugging enables Steam's localhost CEF "
+                    "debugging port on every future Steam launch.\n\n"
+                    "Only enable this if you understand the local risk, or use '--launch' "
+                    "to start Steam with debugging only when SteamBooster is running.\n\n"
+                    "Continue?",
+                    QMessageBox.Yes | QMessageBox.No,
+                    QMessageBox.No,
+                )
+                if reply != QMessageBox.Yes:
+                    return
+                if trigger.is_symlink():
+                    QMessageBox.warning(self, "SteamBooster Linux", "Refusing symlink trigger file.")
+                    return
+                fd = os.open(str(trigger), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+                os.close(fd)
+                self.append_log(f"[tray] Created {trigger} (mode 0600)")
         except OSError as err:
             QMessageBox.warning(self, "SteamBooster Linux", f"Failed toggling trigger file: {err}")
         self.refresh_env_status()

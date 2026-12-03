@@ -5,14 +5,22 @@
 ## Что реализовано
 
 - **CDP-инжектор (`src/injector.ts`, `src/cdp-client.ts`)**:
-  - Автоматическое определение запущенного `steam` / `steamwebhelper` через `/proc` и порта DevTools (`-devtools-port` / `--remote-debugging-port`, по умолчанию `8080`), запуск или перезапуск Steam с флагами `-cef-enable-debugging -devtools-port=8080`, либо управление файлом `~/.local/share/Steam/.cef-enable-remote-debugging` (в том числе для Flatpak `com.valvesoftware.Steam`).
+  - Автоматическое определение запущенного `steam` / `steamwebhelper` через `/proc`, проверка владельца слушающего CDP-сокета (`/proc/net/tcp{,6}` + `/proc/<pid>/fd` + UID + проверка пути бинарника Steam и `/json/version`), валидация каждого `webSocketDebuggerUrl` (`127.0.0.1:<port>/devtools/...`), выбор случайного свободного порта при `--launch` или явный `--devtools-port=<port>`.
+  - Строгий origin-gate (`targets.ts` + runtime origin-guard в начале бандла + авто-отцепление `web`/`site`-таргета при навигации на сторонний origin).
   - Классификация и инъекция в 5 типов контекстов: `shared` (`SharedJSContext`), `tabbedBrowser` (`TabbedPopupBrowser`), `main` (главное окно Steam), `web` (`store/steamcommunity/help/checkout.steampowered.com` с `Page.addScriptToEvaluateOnNewDocument`), `site` (внешняя страница SteamBalance через `resources/site_bridge.js`).
   - Порядок запуска строго соблюдается: `SharedJSContext` инжектируется первым, чтобы `BroadcastChannel` / `PopupManager`-relay был готов до подключения `Main`/`Web`.
 - **Host Bridge & Capabilities (`src/bridge-ops.ts`, `src/secrets.ts`, `src/crypto-store.ts`)**:
-  - Генерация одноразовых per-launch секретов и per-plugin токенов (`_sec`, `__SB_PLUGIN_BOOT__`).
-  - Шифрованное локальное хранилище плагинов (`AES-256-GCM` с AAD `${pluginId}/${name}`, ключом в `~/.local/share/steambooster-linux/configs/.master.key`, лимитом 256 KB на чтение и 4 MB на плагин).
-  - Проксирование `net_fetch` с проверкой `allowedHosts`, `https://`, `redirect: 'manual'`, фильтрацией системных заголовков и добавлением заголовков `x-booster*`.
-  - Шина событий `bus.publish` с проверкой префикса топика, кэш регионов Steam `store_countries.json`, редактирование чувствительных полей в ротируемых логах (`~/.local/share/steambooster-linux/logs/steambooster.log`).
+  - Одноразовые per-launch секреты и per-plugin токены с constant-time проверкой (`timingSafeEqual` по SHA-256 дайджестам).
+  - Шифрованное локальное хранилище плагинов (`AES-256-GCM` с AAD `${pluginId}/${name}`, персистентным 32-байтовым ключом в `~/.local/share/steambooster-linux/configs/.master.key` с проверкой `lstat` / `0600` / UID, проверкой членства плагина в активном манифесте, лимитом 256 KB на чтение и 4 MB на плагин).
+  - Потоково-ограниченный `net_fetch` (до 2 MB с `Content-Length` + streaming reader limit, только `https://`, проверка `allowedHosts`, `redirect: 'manual'`, фильтрация заголовков).
+  - Поддержка подписанных v2-манифестов (`--manifest-url` **обязательно** требует `--manifest-pubkey` в режиме fail-closed; проверка Ed25519, semver, CDN-allowlist и CSS-селекторов `tabbedShellHints`; `--dev-plugin` заблокирован при `SB_PRODUCTION=1`).
+  - Аутентифицированная и rate-limited шина `log` с санитайзингом от log forging (`CR/LF`) и эвристической редакцией секретов/PII.
+
+## Модель угроз и приватность (Site Bridge & PII)
+
+- **Site Bridge (`resources/site_bridge.js`, `src/site-host.ts`)**: страница на настроенном `https://`-origin (`frontOrigin`, по умолчанию `https://steambalance.cc`) получает ограниченный набор методов (`getSteamId`, `getStoreCountry`, `getRateAccountData`, `getFriends`, `getFriendData`, `purchaseKey`, `activateKey`) под защитой per-launch `siteToken` и нативного rate-limiting'а. Безопасность этих операций предполагает корректный CSP / отсутствие XSS на самом сайте `frontOrigin`.
+- **Приватность**: Steam `accountName` не записывается в `steambooster.log`; `setup_id` хранится в `~/.local/share/steambooster-linux/setup_id` (`0600`) для технической диагностики; чувствительные поля (токены, JWT, email, SteamID) редактируются в логах.
+- **CEF-триггер (`.cef-enable-remote-debugging`)**: включайте только при осознанной необходимости, так как он открывает localhost CDP-порт при каждом запуске Steam; предпочтительнее использовать `--launch` / `--restart-steam` с динамическим портом. `./install.sh --uninstall` удаляет триггер автоматически.
 - **TabbedBrowser & заголовки окон (`resources/tabbed_shell_controller.js.in`, `src/x11-title.ts`)**:
   - Скрытие стандартной верхней панели навигации для вкладок SteamBalance (`hideTopChrome`), управление кнопкой `close` и заголовком вкладки.
   - Обновление нативных заголовков окон через CDP + X11 `xdotool`/`xprop` (включая XWayland на Wayland).

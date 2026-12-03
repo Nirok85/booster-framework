@@ -1,4 +1,4 @@
-import { randomBytes } from 'node:crypto';
+import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
 import type { ResolvedPlugin } from './manifest';
 
 export interface LaunchSecrets {
@@ -27,9 +27,15 @@ function randIdentifier(prefix: string): string {
   return `${prefix}_${randHex(8)}`;
 }
 
+function sha256Digest(value: string): Buffer {
+  return createHash('sha256').update(value, 'utf8').digest();
+}
+
 export class SecretRegistry {
   readonly launch: LaunchSecrets;
-  private readonly pluginTokens = new Map<string, ResolvedPlugin>();
+  private frameworkDigest: Buffer;
+  private siteTokenDigest: Buffer;
+  private readonly pluginEntries: Array<{ digest: Buffer; plugin: ResolvedPlugin }> = [];
   private readonly idToToken = new Map<string, string>();
 
   constructor() {
@@ -46,14 +52,16 @@ export class SecretRegistry {
       siteResolverName: randIdentifier('__sb_sr'),
       siteToken: randHex(24),
     };
+    this.frameworkDigest = sha256Digest(this.launch.frameworkToken);
+    this.siteTokenDigest = sha256Digest(this.launch.siteToken);
   }
 
   assignPluginTokens(plugins: readonly ResolvedPlugin[]): void {
-    this.pluginTokens.clear();
+    this.pluginEntries.length = 0;
     this.idToToken.clear();
     for (const p of plugins) {
       const tok = randHex(24);
-      this.pluginTokens.set(tok, p);
+      this.pluginEntries.push({ digest: sha256Digest(tok), plugin: p });
       this.idToToken.set(p.meta.id, tok);
     }
   }
@@ -62,13 +70,24 @@ export class SecretRegistry {
     return this.idToToken.get(pluginId);
   }
 
+  verifySiteToken(token: unknown): boolean {
+    if (typeof token !== 'string' || token.length === 0) return false;
+    return timingSafeEqual(sha256Digest(token), this.siteTokenDigest);
+  }
+
   authenticate(token: unknown): TokenIdentity | null {
     if (typeof token !== 'string' || token.length === 0) return null;
-    if (token === this.launch.frameworkToken) {
+    const candidate = sha256Digest(token);
+    if (timingSafeEqual(candidate, this.frameworkDigest)) {
       return { kind: 'framework' };
     }
-    const plugin = this.pluginTokens.get(token);
-    if (!plugin) return null;
-    return { kind: 'plugin', plugin };
+    let matched: ResolvedPlugin | null = null;
+    for (const entry of this.pluginEntries) {
+      if (timingSafeEqual(candidate, entry.digest)) {
+        matched = entry.plugin;
+      }
+    }
+    if (!matched) return null;
+    return { kind: 'plugin', plugin: matched };
   }
 }

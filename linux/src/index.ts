@@ -26,15 +26,11 @@ import {
 } from './steam-linux';
 
 function resolveLinuxBaseDir(): string {
-  // When running via `bun run src/index.ts`, import.meta.dir is `<repo>/linux/src`.
-  // When running compiled binary (`out/steambooster-linux` or `~/.local/bin/steambooster-linux`),
-  // check repo sibling or XDG data dir for resources.
+  // Never trust process.cwd() — only check the injector's own directory layout and XDG dataDir.
   const candidates = [
     resolve(import.meta.dir, '..'),
     resolve(dirname(process.execPath), '..'),
     resolve(dirname(process.execPath)),
-    resolve(process.cwd(), 'linux'),
-    resolve(process.cwd()),
     join(resolveXdgPaths().dataDir),
   ];
   for (const c of candidates) {
@@ -59,18 +55,24 @@ async function runDoctor(cfg: CliConfig, paths: LinuxPaths, baseDir: string, log
 
   const steamDir = findSteamDir(cfg.steamDir);
   const launcher = findSteamLauncher(cfg.steamBin);
-  const proc = inspectSteamProcesses();
+  const proc = inspectSteamProcesses('/proc', { steamDir: steamDir ?? undefined });
   const cefFile = steamDir ? join(steamDir, '.cef-enable-remote-debugging') : null;
+  const cefPresent = Boolean(cefFile && existsSync(cefFile));
   console.log(`Steam dir        : ${steamDir ?? 'NOT FOUND'}`);
   console.log(`Steam launcher   : ${launcher?.display ?? 'NOT FOUND'}`);
-  console.log(`CEF trigger file : ${cefFile && existsSync(cefFile) ? `present (${cefFile})` : 'absent'}`);
+  console.log(`CEF trigger file : ${cefPresent ? `present (${cefFile}) [WARNING: persistent CDP open on every Steam launch]` : 'absent'}`);
   console.log(`Steam running    : ${proc.steamRunning ? `yes (steam=${proc.steamPids.join(',')}, webhelper=${proc.webhelperPids.join(',')})` : 'no'}`);
   console.log(`Active CDP port  : ${proc.cdpPort ?? 'none detected'}`);
 
   const port = cfg.devtoolsPort ?? proc.cdpPort ?? DEFAULT_DEVTOOLS_PORT;
-  const cdpUp = await isCdpAlive(port);
-  console.log(`CDP 127.0.0.1:${port}: ${cdpUp ? 'REACHABLE' : 'unreachable'}`);
+  const cdpUp = await isCdpAlive(port, 1200, { steamDir: steamDir ?? undefined });
+  console.log(`CDP 127.0.0.1:${port}: ${cdpUp ? 'REACHABLE (verified Steam owner)' : 'unreachable / unverified'}`);
   console.log(`X11 tools        : xdotool=${toolPresent('xdotool')}, xprop=${toolPresent('xprop')}, DISPLAY=${process.env['DISPLAY'] ?? '(unset)'}, WAYLAND=${process.env['WAYLAND_DISPLAY'] ?? '(unset)'}`);
+
+  if (cfg.manifestUrl && !cfg.manifestPubkey) {
+    console.error('Manifest check FAIL: --manifest-url requires --manifest-pubkey (fail-closed verification)');
+    return 1;
+  }
 
   try {
     const bundles = await resolveAllBundles(cfg, paths, baseDir, logger);
@@ -102,7 +104,13 @@ async function main(): Promise<void> {
       process.exit(1);
     }
     const target = setCefDebugTriggerFile(steamDir, cfg.enableCefFile);
-    logger.info('steam', cfg.enableCefFile ? `Created ${target}` : `Removed ${target}`);
+    logger.info('steam', cfg.enableCefFile ? `Created ${target} (mode 0600)` : `Removed ${target}`);
+    if (cfg.enableCefFile) {
+      logger.warn(
+        'steam',
+        'Security notice: .cef-enable-remote-debugging opens a localhost CDP port on every Steam launch. Disable with --disable-cef-file when not needed.',
+      );
+    }
     process.exit(0);
   }
 

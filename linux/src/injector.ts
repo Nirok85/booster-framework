@@ -10,7 +10,16 @@ import { resolveAllBundles, type ResolvedBundles } from './manifest';
 import { SecretRegistry } from './secrets';
 import { SiteHost } from './site-host';
 import { StoreCountryCache } from './store-country';
-import { classifyTarget, needsDomProbe, type CdpTargetInfo, type TargetDomProbe, type TargetKind } from './targets';
+import {
+  classifyTarget,
+  isTargetUrlAllowedForKind,
+  needsDomProbe,
+  STEAM_WEB_HOSTS,
+  validateWebSocketDebuggerUrl,
+  type CdpTargetInfo,
+  type TargetDomProbe,
+  type TargetKind,
+} from './targets';
 
 interface AttachedTarget extends SessionRef {
   kind: TargetKind;
@@ -187,7 +196,24 @@ export class SteamBoosterInjector {
     return Array.isArray(data) ? (data as CdpTargetInfo[]) : [];
   }
 
+  private buildOriginGuardSnippet(kind: ContextKind): string {
+    if (kind === ContextKind.Web) {
+      const hostsJson = JSON.stringify(Array.from(STEAM_WEB_HOSTS));
+      return `if (typeof location !== 'object' || location.protocol !== 'https:' || !${hostsJson}.includes(String(location.hostname || '').toLowerCase())) return;`;
+    }
+    return [
+      "const __sb_href = typeof location === 'object' ? String(location.href || '') : '';",
+      "const __sb_host = typeof location === 'object' ? String(location.hostname || '').toLowerCase() : '';",
+      "const __sb_proto = typeof location === 'object' ? String(location.protocol || '') : '';",
+      "const __sb_trusted = (__sb_proto === 'https:' && __sb_host === 'steamloopback.host') || __sb_href === 'about:blank' || __sb_href.startsWith('about:blank?') || __sb_href.startsWith('about:blank#');",
+      'if (!__sb_trusted) return;',
+    ].join('\n');
+  }
+
   private async probeTargetDom(wsUrl: string): Promise<TargetDomProbe | undefined> {
+    if (!validateWebSocketDebuggerUrl(wsUrl, this.opts.cdpPort)) {
+      return undefined;
+    }
     const probeClient = new CdpClient(wsUrl);
     try {
       await probeClient.connect(2000);
@@ -208,8 +234,9 @@ export class SteamBoosterInjector {
   }
 
   private composeInjectionScript(kind: ContextKind): string {
+    const guard = this.buildOriginGuardSnippet(kind);
     const prefix = buildManifestPrefixScript(this.bundles, kind, this.secrets, this.opts.injectorVersion);
-    const chunks = [prefix, this.bundles.frameworkCode];
+    const chunks = [guard, prefix, this.bundles.frameworkCode];
 
     const userDisabled = new Set(this.bundles.userDisabledPlugins);
     for (const p of this.bundles.plugins) {
@@ -225,7 +252,7 @@ export class SteamBoosterInjector {
       const { controllerJs } = loadTabbedShellResources(this.linuxBaseDir);
       chunks.push(controllerJs);
     }
-    return chunks.join('\n;\n');
+    return `(() => {\n${chunks.join('\n;\n')}\n})();`;
   }
 
   private composeSiteBridgeScript(): string {
@@ -242,6 +269,10 @@ export class SteamBoosterInjector {
 
   private async attachAndInject(target: CdpTargetInfo, kind: TargetKind): Promise<void> {
     if (!target.webSocketDebuggerUrl || kind === 'ignore') return;
+    if (!validateWebSocketDebuggerUrl(target.webSocketDebuggerUrl, this.opts.cdpPort)) {
+      this.opts.logger.warn('cdp', `Rejected unexpected webSocketDebuggerUrl on ${target.id}: ${target.webSocketDebuggerUrl}`);
+      return;
+    }
     if (this.bundles.disabled) return;
 
     const client = new CdpClient(target.webSocketDebuggerUrl);
@@ -319,11 +350,9 @@ export class SteamBoosterInjector {
       return;
     }
 
-    // Main / Shared / TabbedBrowser: evaluate sequentially (prefix+framework, then each plugin).
-    const prefixAndFw = [
-      buildManifestPrefixScript(this.bundles, kind, this.secrets, this.opts.injectorVersion),
-      this.bundles.frameworkCode,
-    ].join('\n;\n');
+    const guard = this.buildOriginGuardSnippet(kind);
+    // Main / Shared / TabbedBrowser: evaluate sequentially with per-plugin isolation & origin guard.
+    const prefixAndFw = `(() => {\n${guard}\n${buildManifestPrefixScript(this.bundles, kind, this.secrets, this.opts.injectorVersion)}\n;\n${this.bundles.frameworkCode}\n})();`;
     await session.client.evaluate(prefixAndFw, { awaitPromise: false, returnByValue: false, timeoutMs: 8000 });
 
     const userDisabled = new Set(this.bundles.userDisabledPlugins);
@@ -332,17 +361,40 @@ export class SteamBoosterInjector {
       if (userDisabled.has(p.meta.id) && !p.required) continue;
       const token = this.secrets.getPluginToken(p.meta.id);
       if (!token) continue;
-      const pluginScript = `${buildPluginBootScript(p.meta.id, token)}\n;\n${p.bundleCode}`;
-      await session.client.evaluate(pluginScript, { awaitPromise: false, returnByValue: false, timeoutMs: 8000 });
+      const pluginScript = `(() => {\n${guard}\ntry {\n${buildPluginBootScript(p.meta.id, token)}\n;\n${p.bundleCode}\n} catch (__sb_err) { console.error('[booster] plugin init error:', __sb_err); }\n})();`;
+      try {
+        await session.client.evaluate(pluginScript, { awaitPromise: false, returnByValue: false, timeoutMs: 8000 });
+      } catch (err) {
+        this.opts.logger.warn('injector', `Plugin '${p.meta.id}' evaluate failed on ${session.targetId}: ${String(err)}`);
+      }
     }
 
     if (kind === ContextKind.TabbedBrowser) {
       const { controllerJs } = loadTabbedShellResources(this.linuxBaseDir);
-      await session.client.evaluate(controllerJs, { awaitPromise: false, returnByValue: false, timeoutMs: 5000 });
+      await session.client.evaluate(`(() => {\n${guard}\n${controllerJs}\n})();`, {
+        awaitPromise: false,
+        returnByValue: false,
+        timeoutMs: 5000,
+      });
     }
 
     session.lastBundleHash = this.bundleFingerprint();
     this.opts.logger.info('injector', `Injected ${kind} target ${session.targetId}`);
+  }
+
+  private async detachSession(id: string, session: AttachedTarget): Promise<void> {
+    if (session.docScriptId && session.client.isOpen()) {
+      try {
+        await session.client.call('Page.removeScriptToEvaluateOnNewDocument', {
+          identifier: session.docScriptId,
+        }, 1500);
+      } catch { /* target closed */ }
+    }
+    session.docScriptId = undefined;
+    session.client.close();
+    if (this.attached.get(id) === session) {
+      this.attached.delete(id);
+    }
   }
 
   async syncTargetsOnce(): Promise<void> {
@@ -364,16 +416,16 @@ export class SteamBoosterInjector {
       // Classify targets, probing ambiguous Steam internal windows.
       const classified: Array<{ target: CdpTargetInfo; kind: TargetKind }> = [];
       for (const t of targets) {
+        if (!validateWebSocketDebuggerUrl(t.webSocketDebuggerUrl, this.opts.cdpPort)) {
+          continue;
+        }
         const existing = this.attached.get(t.id);
         if (existing) {
-          // If a Web target navigated into or out of site origin, detach so it reclassifies cleanly.
-          const newKind = classifyTarget(t, this.opts.cfg.frontOrigin);
-          if (existing.kind === 'site' && newKind !== 'site') {
-            existing.client.close();
-            this.attached.delete(t.id);
-          } else if (existing.kind !== 'site' && newKind === 'site') {
-            existing.client.close();
-            this.attached.delete(t.id);
+          // Detach immediately if target navigated outside its kind's allowed origin set (e.g. web -> evil.com).
+          if (!isTargetUrlAllowedForKind(existing.kind, t.url ?? '', this.opts.cfg.frontOrigin)) {
+            this.opts.logger.info('injector', `Detaching ${existing.kind} target ${t.id} after origin change -> ${t.url}`);
+            await this.detachSession(t.id, existing);
+            // Fall through in case it navigated into another injectable origin (e.g. web -> site).
           } else {
             existing.lastUrl = t.url;
             continue;
@@ -383,7 +435,7 @@ export class SteamBoosterInjector {
         if (needsDomProbe(t) && t.webSocketDebuggerUrl) {
           probe = await this.probeTargetDom(t.webSocketDebuggerUrl);
         }
-        const kind = classifyTarget(t, this.opts.cfg.frontOrigin, probe);
+        const kind = classifyTarget(t, this.opts.cfg.frontOrigin, probe, this.opts.cdpPort);
         if (kind !== 'ignore') classified.push({ target: t, kind });
       }
 

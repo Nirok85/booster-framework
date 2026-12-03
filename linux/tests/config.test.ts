@@ -97,6 +97,9 @@ describe('linux config & XDG paths', () => {
     expect(def.manifestPollIntervalSec).toBe(3600);
 
     expect(() => parseCliArgs(['--front-url=http://insecure.local'], {})).toThrow();
+    expect(() => parseCliArgs(['--front-url=https://user:pass@steambalance.cc'], {})).toThrow();
+    expect(() => parseCliArgs(['--manifest-url=http://insecure.local/m.json'], {})).toThrow();
+    expect(() => parseCliArgs(['--dev-plugin=./foo.js'], { SB_PRODUCTION: '1' })).toThrow(/SB_PRODUCTION=1/);
     expect(() => parseCliArgs(['--devtools-port=70000'], {})).toThrow();
     expect(() => parseCliArgs(['--unknown-flag'], {})).toThrow();
   });

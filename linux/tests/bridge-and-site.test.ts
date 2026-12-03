@@ -241,12 +241,129 @@ describe('BridgeRouter & SecretRegistry', () => {
         kind: 'notify',
         token: tokMain,
         op: 'log',
-        args: { level: 'info', msg: 'diag', meta: { token: 'SECRET123', ok: true } },
+        args: {
+          level: 'info',
+          msg: 'diag\n[error] forged line user@example.com eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0In0.sigval123',
+          meta: { token: 'SECRET123', rawData: 'a'.repeat(40), ok: true },
+        },
       }),
     );
+    // M-2: unauthenticated notify must be ignored completely
+    await router.handleRawEnvelope(
+      sessions[0]!,
+      JSON.stringify({
+        kind: 'notify',
+        token: 'forged-or-missing',
+        pluginId: 'spoofed',
+        op: 'log',
+        args: { level: 'error', msg: 'UNAUTH_SPOOF_ENTRY' },
+      }),
+    );
+    // L-6: logUserData must not write Steam accountName (login) to disk
+    await router.handleRawEnvelope(
+      sessions[1]!,
+      JSON.stringify({
+        requestId: 10,
+        token: secrets.launch.frameworkToken,
+        op: 'logUserData',
+        args: { login: 'private_steam_login_xyz', country: 'KZ', currency: 'KZT' },
+      }),
+    );
+
     const logText = readFileSync(join(dir, 'steambooster.log'), 'utf8');
     expect(logText).toContain('<redacted>');
+    expect(logText).toContain('<email-redacted>');
+    expect(logText).toContain('<jwt-redacted>');
+    expect(logText).toContain('<hex-redacted>');
     expect(logText).not.toContain('SECRET123');
+    expect(logText).not.toContain('UNAUTH_SPOOF_ENTRY');
+    expect(logText).not.toContain('private_steam_login_xyz');
+    expect(logText).not.toContain('\n[error] forged line');
+
+    // L-4: plugin removed from manifest cannot read/write configs
+    bundles.plugins.pop();
+    await router.handleRawEnvelope(
+      sessions[0]!,
+      JSON.stringify({ requestId: 11, token: tokLimited, op: 'config_read', args: { name: 'prefs' } }),
+    );
+    // community-limited lacks capability, test booster-checkout removed too:
+    bundles.plugins.length = 0;
+    await router.handleRawEnvelope(
+      sessions[0]!,
+      JSON.stringify({ requestId: 12, token: tokMain, op: 'config_read', args: { name: 'prefs' } }),
+    );
+    expect(webClient.evals.at(-1)).toContain('plugin_id not in current manifest');
+  });
+
+  test('M-1: net_fetch aborts streaming bodies >2MB and rejects oversized Content-Length before buffering', async () => {
+    const dir = makeTmpDir();
+    const logger = new Logger({ logsDir: dir, stdout: false });
+    const configStore = new ConfigStore(join(dir, 'configs'), logger);
+    const storeCountries = new StoreCountryCache(join(dir, 'countries.json'));
+    const secrets = new SecretRegistry();
+    const pMain = makeTestPlugin();
+    secrets.assignPluginTokens([pMain]);
+    const bundles: ResolvedBundles = {
+      frameworkPath: '/tmp/fw.js',
+      frameworkCode: '',
+      frameworkSha256: 'f'.repeat(64),
+      plugins: [pMain],
+      tabbedShellHints: [],
+      userDisabledPlugins: [],
+      disabled: false,
+    };
+
+    const webClient = new FakeCdpClient();
+    const session: SessionRef = { sessionId: 'web1', targetId: 'web1', kind: 'web', client: webClient as never };
+    let pulledChunks = 0;
+    let streamCancelled = false;
+    let mode: 'cl' | 'stream' = 'cl';
+
+    const router = new BridgeRouter({
+      cfg: DEFAULT_CFG,
+      logger,
+      setupId: '11111111-1111-4111-8111-111111111111',
+      injectorVersion: '1.0.4-linux',
+      getFrameworkVersion: () => '1.0.4',
+      configStore,
+      storeCountries,
+      secrets,
+      getBundles: () => bundles,
+      getCdpPort: () => 8080,
+      getSessions: () => [session],
+      fetchImpl: (async () => {
+        if (mode === 'cl') {
+          return new Response('small', { status: 200, headers: { 'content-length': String(10 * 1024 * 1024) } });
+        }
+        const chunk = new Uint8Array(512 * 1024);
+        const stream = new ReadableStream<Uint8Array>({
+          pull(ctrl) {
+            pulledChunks += 1;
+            ctrl.enqueue(chunk);
+          },
+          cancel() {
+            streamCancelled = true;
+          },
+        });
+        return new Response(stream, { status: 200 });
+      }) as unknown as typeof fetch,
+    });
+
+    const tok = secrets.getPluginToken('booster-checkout')!;
+    await router.handleRawEnvelope(
+      session,
+      JSON.stringify({ requestId: 1, token: tok, op: 'net_fetch', args: { url: 'https://steambalance.cc/big' } }),
+    );
+    expect(webClient.evals.at(-1)).toContain('Content-Length too large');
+
+    mode = 'stream';
+    await router.handleRawEnvelope(
+      session,
+      JSON.stringify({ requestId: 2, token: tok, op: 'net_fetch', args: { url: 'https://steambalance.cc/stream' } }),
+    );
+    expect(webClient.evals.at(-1)).toContain('response too large');
+    expect(pulledChunks).toBeLessThanOrEqual(6);
+    expect(streamCancelled).toBe(true);
   });
 });
 
@@ -302,5 +419,14 @@ describe('SiteHost & validateSiteCall', () => {
     expect(mainClient.evals.at(-1)).toContain(secrets.launch.keysActivate);
     expect(mainClient.evals.at(-1)).toContain('"K1-K2-K3"');
     expect(siteClient.evals.at(-1)).toContain('"activated":true');
+
+    // L-11: rate limit sensitive site calls (>5 activateKey calls inside window)
+    for (let i = 0; i < 5; i++) {
+      await host.handleRawEnvelope(
+        { client: siteClient as never },
+        JSON.stringify({ requestId: 10 + i, token: secrets.launch.siteToken, op: 'activateKey', args: { key: `K-${i}` } }),
+      );
+    }
+    expect(siteClient.evals.at(-1)).toContain('rate_limited');
   });
 });

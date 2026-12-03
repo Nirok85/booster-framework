@@ -22,8 +22,10 @@ const SVG_ALLOWED_ATTRS = new Set([
 ]);
 
 export function sanitizeIconSvg(svg: string, doc: Document): Element | null {
+  const ParserCtor = doc.defaultView?.DOMParser ?? globalThis.DOMParser;
+  if (typeof ParserCtor !== 'function') return null;
   let parsed: Document;
-  try { parsed = new DOMParser().parseFromString(svg, 'image/svg+xml'); }
+  try { parsed = new ParserCtor().parseFromString(svg, 'image/svg+xml'); }
   catch { return null; }
   const root = parsed.documentElement;
   if (!root || root.tagName.toLowerCase() !== 'svg') return null;
